@@ -50,3 +50,7 @@ pub const LIBRARY: Query = Query::new(
     "libraryV3",
     "83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c",
 );
+pub const SAVED_TRACKS: Query = Query::new(
+    "fetchLibraryTracks",
+    "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
+);

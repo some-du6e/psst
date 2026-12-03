@@ -539,6 +539,26 @@ impl WebApi {
         Ok(results)
     }
 
+    /// Collect a result set that pathfinder pages by offset.  `load` gets the
+    /// offset and limit and returns one page's items with the total count.
+    fn load_by_offset<T>(
+        &self,
+        limit: usize,
+        mut load: impl FnMut(usize, usize) -> Result<(Vec<T>, usize), Error>,
+    ) -> Result<Vec<T>, Error> {
+        let mut items = Vec::new();
+        let mut offset = 0;
+        loop {
+            let (page, total) = load(offset, limit)?;
+            let count = page.len();
+            items.extend(page);
+            offset += limit;
+            if count == 0 || offset >= total.min(self.paginated_limit) {
+                break Ok(items);
+            }
+        }
+    }
+
     /// Load local track files from the official client's database.
     pub fn load_local_tracks(&self, username: &str) {
         if let Err(err) = self
@@ -1046,6 +1066,141 @@ struct CoverArt {
     sources: Vector<Image>,
 }
 
+impl CoverArt {
+    /// The sources, largest first, which is the order `Image::at_least_of_size`
+    /// expects.  Pathfinder sends them in no particular order.
+    fn images(&self) -> Vector<Image> {
+        sorted_images(self.sources.clone())
+    }
+}
+
+fn sorted_images(images: Vector<Image>) -> Vector<Image> {
+    let mut images: Vec<Image> = images.into_iter().collect();
+    images.sort_by_key(|image| std::cmp::Reverse(image.width.unwrap_or(0)));
+    images.into_iter().collect()
+}
+
+// An album in a pathfinder list (library, search).  `date` is either an ISO
+// string with a precision, or just a year.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerAlbumEntity {
+    uri: String,
+    #[serde(default)]
+    name: Arc<str>,
+    #[serde(default)]
+    artists: ReleaseArtists,
+    #[serde(default)]
+    cover_art: CoverArt,
+    date: Option<PartnerDate>,
+    #[serde(rename = "type")]
+    album_type: Option<String>,
+}
+
+impl PartnerAlbumEntity {
+    fn to_album(&self) -> Album {
+        let (release_date, release_date_precision) = self
+            .date
+            .as_ref()
+            .map(PartnerDate::to_date)
+            .unwrap_or((None, None));
+        Album {
+            id: uri_id(&self.uri),
+            name: self.name.clone(),
+            album_type: album_type(self.album_type.as_deref()),
+            images: self.cover_art.images(),
+            artists: self.artists.to_links(),
+            copyrights: Vector::new(),
+            label: "".into(),
+            tracks: Vector::new(),
+            release_date,
+            release_date_precision,
+        }
+    }
+}
+
+fn album_type(kind: Option<&str>) -> AlbumType {
+    match kind {
+        Some("SINGLE") | Some("EP") => AlbumType::Single,
+        Some("COMPILATION") => AlbumType::Compilation,
+        _ => AlbumType::Album,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerDate {
+    iso_string: Option<String>,
+    precision: Option<String>,
+    year: Option<i32>,
+}
+
+impl PartnerDate {
+    fn to_date(&self) -> (Option<Date>, Option<DatePrecision>) {
+        // "2024-11-07T00:00:00Z": only the date part matters.
+        let mut parts = self
+            .iso_string
+            .as_deref()
+            .unwrap_or_default()
+            .split(['-', 'T']);
+        let year = parts
+            .next()
+            .and_then(|year| year.parse().ok())
+            .or(self.year);
+        let month = parts.next().and_then(|month| month.parse().ok());
+        let day = parts.next().and_then(|day| day.parse().ok());
+        let precision = match self.precision.as_deref() {
+            Some("YEAR") => Some("YEAR"),
+            Some("MONTH") => Some("MONTH"),
+            Some(_) => Some("DAY"),
+            None if self.year.is_some() => Some("YEAR"),
+            None => None,
+        };
+        ReleaseDate {
+            year,
+            month,
+            day,
+            precision: precision.map(String::from),
+        }
+        .to_date()
+    }
+}
+
+// A show in a pathfinder list or page.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerShow {
+    uri: String,
+    #[serde(default)]
+    name: Arc<str>,
+    #[serde(default)]
+    cover_art: CoverArt,
+    publisher: Option<PartnerPublisher>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PartnerPublisher {
+    #[serde(default)]
+    name: Arc<str>,
+}
+
+impl PartnerShow {
+    fn to_show(&self) -> Show {
+        Show {
+            id: uri_id(&self.uri),
+            name: self.name.clone(),
+            images: self.cover_art.images(),
+            publisher: self
+                .publisher
+                .as_ref()
+                .map_or_else(|| "".into(), |publisher| publisher.name.clone()),
+            description: sanitize_html_string(self.description.as_deref().unwrap_or_default()),
+            total_episodes: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ReleaseDate {
     #[serde(default)]
@@ -1483,20 +1638,14 @@ impl WebApi {
 
 /// Library endpoints.
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-albums/
     pub fn get_saved_albums(&self) -> Result<Vector<Arc<Album>>, Error> {
-        #[derive(Clone, Deserialize)]
-        struct SavedAlbum {
-            album: Arc<Album>,
-        }
-
-        let request =
-            &RequestBuilder::new("v1/me/albums", Method::Get, None).query("market", "from_token");
-
         Ok(self
-            .load_all_pages(request)?
+            .library_items("Albums")?
             .into_iter()
-            .map(|item: SavedAlbum| item.album)
+            .filter_map(|entity| match entity {
+                LibraryEntity::Album(album) => Some(Arc::new(album.to_album())),
+                _ => None,
+            })
             .collect())
     }
 
@@ -1514,35 +1663,33 @@ impl WebApi {
         self.send_empty_json(request)
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks/
     pub fn get_saved_tracks(&self) -> Result<Vector<Arc<Track>>, Error> {
-        #[derive(Clone, Deserialize)]
-        struct SavedTrack {
-            track: Arc<Track>,
-        }
-        let request =
-            &RequestBuilder::new("v1/me/tracks", Method::Get, None).query("market", "from_token");
-        Ok(self
-            .load_all_pages(request)?
+        let items = self.load_by_offset(50, |offset, limit| {
+            let variables = json!({ "offset": offset, "limit": limit });
+            let response: SavedTracksResponse = self.query(pathfinder::SAVED_TRACKS, variables)?;
+            let page = response.data.me.library.tracks;
+            Ok((page.items, page.total_count))
+        })?;
+        Ok(items
             .into_iter()
-            .map(|item: SavedTrack| item.track)
+            .filter_map(|item| {
+                let mut track = item.track.data?;
+                track.uri = item.track.uri;
+                Some(track)
+            })
+            .enumerate()
+            .filter_map(|(pos, track)| track.to_track(pos).map(Arc::new))
             .collect())
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-shows
     pub fn get_saved_shows(&self) -> Result<Vector<Arc<Show>>, Error> {
-        #[derive(Clone, Deserialize)]
-        struct SavedShow {
-            show: Arc<Show>,
-        }
-
-        let request =
-            &RequestBuilder::new("v1/me/shows", Method::Get, None).query("market", "from_token");
-
         Ok(self
-            .load_all_pages(request)?
+            .library_items("Podcasts & Shows")?
             .into_iter()
-            .map(|item: SavedShow| item.show)
+            .filter_map(|entity| match entity {
+                LibraryEntity::Podcast(show) => Some(Arc::new(show.to_show())),
+                _ => None,
+            })
             .collect())
     }
 
@@ -1831,13 +1978,13 @@ impl PartnerPlaylist {
         Playlist {
             id: uri_id(&self.uri),
             name: self.name.clone(),
-            images: Some(
+            images: Some(sorted_images(
                 self.images
                     .items
                     .iter()
                     .flat_map(|image| image.sources.iter().cloned())
                     .collect(),
-            ),
+            )),
             description: sanitize_html_string(self.description.as_deref().unwrap_or_default()),
             track_count: self.content.as_ref().map(|content| content.total_count),
             owner: self.owner_v2.as_ref().map_or_else(
@@ -1864,7 +2011,7 @@ impl PartnerTrack {
             album: self.album_of_track.as_ref().map(|album| AlbumLink {
                 id: uri_id(&album.uri),
                 name: album.name.clone(),
-                images: album.cover_art.sources.clone(),
+                images: album.cover_art.images(),
             }),
             artists: self.artists.to_links(),
             duration: Duration::from_millis(
@@ -1929,8 +2076,52 @@ struct LibraryItemWrapper {
 #[serde(tag = "__typename")]
 enum LibraryEntity {
     Playlist(PartnerPlaylist),
+    Album(PartnerAlbumEntity),
+    Podcast(PartnerShow),
     #[serde(other)]
     Other,
+}
+
+// `fetchLibraryTracks` response: one page of Liked Songs.
+#[derive(Deserialize)]
+struct SavedTracksResponse {
+    data: SavedTracksData,
+}
+
+#[derive(Deserialize)]
+struct SavedTracksData {
+    me: SavedTracksMe,
+}
+
+#[derive(Deserialize)]
+struct SavedTracksMe {
+    library: SavedTracksLibrary,
+}
+
+#[derive(Deserialize)]
+struct SavedTracksLibrary {
+    tracks: SavedTracksPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedTracksPage {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    items: Vec<SavedTrackItem>,
+}
+
+#[derive(Deserialize)]
+struct SavedTrackItem {
+    track: SavedTrackWrapper,
+}
+
+#[derive(Deserialize)]
+struct SavedTrackWrapper {
+    #[serde(rename = "_uri")]
+    uri: String,
+    data: Option<PartnerTrack>,
 }
 
 /// Playlist endpoints.
@@ -1938,17 +2129,13 @@ impl WebApi {
     /// Every item in one section of the user's library.  `filter` is the
     /// section's name in Spotify's library view, like "Playlists".
     fn library_items(&self, filter: &str) -> Result<Vec<LibraryEntity>, Error> {
-        const PAGE: usize = 50;
-
-        let mut items = Vec::new();
-        let mut offset = 0;
-        loop {
+        self.load_by_offset(50, |offset, limit| {
             let variables = json!({
                 "filters": [filter],
                 "order": null,
                 "textFilter": null,
                 "features": [],
-                "limit": PAGE,
+                "limit": limit,
                 "offset": offset,
                 "flatten": true,
                 "expandedFolders": [],
@@ -1957,13 +2144,9 @@ impl WebApi {
             });
             let response: LibraryResponse = self.query(pathfinder::LIBRARY, variables)?;
             let page = response.data.me.library_v3;
-            let count = page.items.len();
-            items.extend(page.items.into_iter().map(|item| item.item.data));
-            offset += PAGE;
-            if count == 0 || offset >= page.total_count.min(self.paginated_limit) {
-                break Ok(items);
-            }
-        }
+            let items = page.items.into_iter().map(|item| item.item.data).collect();
+            Ok((items, page.total_count))
+        })
     }
 
     /// Read one page of a playlist through pathfinder.  Development-mode apps
