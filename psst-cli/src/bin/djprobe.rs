@@ -172,11 +172,14 @@ fn main() {
         let mut body = Vec::new();
         let _ = r.body_mut().as_reader().read_to_end(&mut body);
         println!(
-            "=== POST {path} [{ctype}] -> {} ({} bytes)",
+            "=== POST {path} [{ctype}] -> {} {:?} ({} bytes) head {:02x?}",
             r.status(),
-            body.len()
+            r.headers().get("content-type"),
+            body.len(),
+            &body[..body.len().min(24)]
         );
-        dump(&body);
+        let _ = std::fs::write(std::env::temp_dir().join("dj-voice.bin"), &body);
+        break;
         // The response is TtsResponse { url = 1 }: fetch the audio it names.
         if let Some(start) = body.iter().position(|b| *b == b'h') {
             let url = String::from_utf8_lossy(&body[start..]).to_string();
