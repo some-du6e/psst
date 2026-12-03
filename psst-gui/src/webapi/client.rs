@@ -52,6 +52,7 @@ use crate::{
 use super::{
     cache::WebApiCache,
     local::LocalTrackManager,
+    pathfinder::{self, Query},
     shortcuts::{parse_home_shortcuts, HomeResponse},
 };
 use sanitize_html::{rules::predefined::DEFAULT, sanitize_str};
@@ -247,6 +248,19 @@ impl WebApi {
     }
 
     fn with_retry(f: impl Fn() -> Result<Response<Body>, Error>) -> Result<Response<Body>, Error> {
+        let response = Self::retry_rate_limited(f)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::WebApiStatus(status.as_u16()));
+        }
+        Ok(response)
+    }
+
+    /// Send a request, waiting and sending it again while Spotify answers 429.
+    /// Any other status is returned as is.
+    fn retry_rate_limited(
+        f: impl Fn() -> Result<Response<Body>, Error>,
+    ) -> Result<Response<Body>, Error> {
         const MAX_RETRIES: u32 = 4;
         // Spotify can ask to wait for hours; don't block a worker that long.
         const MAX_RETRY_AFTER_SECS: u64 = 30;
@@ -268,11 +282,112 @@ impl WebApi {
                     continue;
                 }
             }
-            if !status.is_success() {
-                return Err(Error::WebApiStatus(status.as_u16()));
-            }
             return Ok(response);
         }
+    }
+
+    /// A pathfinder GraphQL request for a persisted `query`.
+    fn pathfinder_request(query: Query, variables: serde_json::Value) -> RequestBuilder {
+        let json = json!({
+            "operationName": query.name,
+            "variables": variables,
+            "extensions": {
+                "persistedQuery": { "version": 1, "sha256Hash": query.hash }
+            },
+        });
+        RequestBuilder::new("pathfinder/v2/query", Method::Post, Some(json))
+            .set_base_uri("api-partner.spotify.com")
+            // Without a client User-Agent, `api-partner` answers 403.
+            .header("User-Agent", Self::user_agent())
+            // `api-partner` rejects the Web API OAuth token; it needs the
+            // first-party Login5 bearer + client-token.
+            .partner_auth()
+    }
+
+    /// Run a persisted pathfinder GraphQL query and deserialize its response.
+    fn query<T: DeserializeOwned>(
+        &self,
+        query: Query,
+        variables: serde_json::Value,
+    ) -> Result<T, Error> {
+        let request = Self::pathfinder_request(query, variables);
+        let response = Self::retry_rate_limited(|| self.request(&request))?;
+        let status = response.status();
+        let body = {
+            let mut reader = response.into_body().into_reader();
+            let mut body = Vec::new();
+            reader.read_to_end(&mut body)?;
+            body
+        };
+        Self::check_query_response(query, status, &body)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Like `query`, but keeps the response in the cache `bucket` under `key`.
+    fn query_cached<T: Data + DeserializeOwned>(
+        &self,
+        query: Query,
+        variables: serde_json::Value,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Cached<T>, Error> {
+        if let Some(file) = self.cache.get(bucket, key) {
+            let cached_at = file.metadata()?.modified()?;
+            let value = serde_json::from_reader(file)?;
+            return Ok(Cached::new(value, cached_at));
+        }
+        let request = Self::pathfinder_request(query, variables);
+        let response = Self::retry_rate_limited(|| self.request(&request))?;
+        let status = response.status();
+        let body = {
+            let mut reader = response.into_body().into_reader();
+            let mut body = Vec::new();
+            reader.read_to_end(&mut body)?;
+            body
+        };
+        Self::check_query_response(query, status, &body)?;
+        let value = serde_json::from_slice(&body)?;
+        self.cache.set(bucket, key, &body);
+        Ok(Cached::fresh(value))
+    }
+
+    /// Turn a failed GraphQL response into an error, and say loudly when the
+    /// failure is a retired query hash, which needs a code change to fix.
+    fn check_query_response(query: Query, status: StatusCode, body: &[u8]) -> Result<(), Error> {
+        let text = String::from_utf8_lossy(body);
+        if text.contains("PersistedQueryNotFound") || text.contains("Invalid query hash") {
+            log::error!(
+                "Spotify no longer knows the {} query hash {}; it needs updating in \
+                 webapi/pathfinder.rs",
+                query.name,
+                query.hash
+            );
+            return Err(Error::WebApiError(format!(
+                "Spotify rejected the {} query (stale query hash)",
+                query.name
+            )));
+        }
+        if !status.is_success() {
+            log::warn!("{} failed with HTTP {status}: {text:.300}", query.name);
+            return Err(Error::WebApiStatus(status.as_u16()));
+        }
+        // GraphQL reports errors in the body of a 200 response.  Partial data
+        // is still usable, so only fail when there is no data at all.
+        #[derive(Deserialize)]
+        struct Errors {
+            data: Option<serde_json::Value>,
+            #[serde(default)]
+            errors: Vec<serde_json::Value>,
+        }
+        if let Ok(response) = serde_json::from_slice::<Errors>(body) {
+            if !response.errors.is_empty() {
+                log::warn!("{} returned errors: {:?}", query.name, response.errors);
+                if response.data.is_none_or(|data| data.is_null()) {
+                    return Err(Error::WebApiError(format!("{} failed", query.name)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Send a request with an empty JSON object, throw away the response body.
@@ -435,7 +550,10 @@ impl WebApi {
         }
     }
 
-    fn load_and_return_home_section(&self, request: &RequestBuilder) -> Result<MixedView, Error> {
+    fn load_and_return_home_section(
+        &self,
+        variables: serde_json::Value,
+    ) -> Result<MixedView, Error> {
         #[derive(Deserialize)]
         pub struct Welcome {
             data: WelcomeData,
@@ -596,7 +714,7 @@ impl WebApi {
         }
 
         // Extract the playlists
-        let result: Welcome = match self.load(request) {
+        let result: Welcome = match self.query(pathfinder::HOME_SECTION, variables) {
             Ok(res) => res,
             Err(e) => {
                 info!("Error loading home section: {e}");
@@ -847,12 +965,6 @@ impl WebApi {
     }
 }
 
-/// Persisted-query hashes for the pathfinder discography operations, extracted
-/// from the web player bundle.  Albums, singles and compilations all share one
-/// document (selected by `operationName`); appears-on is a separate one.
-const DISCOGRAPHY_HASH: &str = "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599";
-const APPEARS_ON_HASH: &str = "9a4bb7a20d6720fe52d7b47bc001cfa91940ddf5e7113761460b4a288d18a4c1";
-
 // Shape of the `queryArtistDiscography*` / `queryArtistAppearsOn` responses.
 // Each operation populates a different field, so all are optional and the
 // caller selects the one it wants.
@@ -1047,32 +1159,28 @@ impl WebApi {
         Ok(ArtistAlbums {
             albums: self.artist_releases(
                 id,
-                "queryArtistDiscographyAlbums",
-                DISCOGRAPHY_HASH,
+                pathfinder::ARTIST_ALBUMS,
                 true,
                 AlbumType::Album,
                 |union| union.discography.albums.as_ref(),
             )?,
             singles: self.artist_releases(
                 id,
-                "queryArtistDiscographySingles",
-                DISCOGRAPHY_HASH,
+                pathfinder::ARTIST_SINGLES,
                 true,
                 AlbumType::Single,
                 |union| union.discography.singles.as_ref(),
             )?,
             compilations: self.artist_releases(
                 id,
-                "queryArtistDiscographyCompilations",
-                DISCOGRAPHY_HASH,
+                pathfinder::ARTIST_COMPILATIONS,
                 true,
                 AlbumType::Compilation,
                 |union| union.discography.compilations.as_ref(),
             )?,
             appears_on: self.artist_releases(
                 id,
-                "queryArtistAppearsOn",
-                APPEARS_ON_HASH,
+                pathfinder::ARTIST_APPEARS_ON,
                 false,
                 AlbumType::Album,
                 |union| union.related_content.appears_on.as_ref(),
@@ -1087,8 +1195,7 @@ impl WebApi {
     fn artist_releases(
         &self,
         id: &str,
-        operation: &str,
-        hash: &str,
+        query: Query,
         order: bool,
         default_type: AlbumType,
         select: impl Fn(&DiscographyUnion) -> Option<&DiscographySection>,
@@ -1106,20 +1213,7 @@ impl WebApi {
             if order {
                 variables["order"] = json!("DATE_DESC");
             }
-            let json = json!({
-                "operationName": operation,
-                "variables": variables,
-                "extensions": {
-                    "persistedQuery": { "version": 1, "sha256Hash": hash }
-                },
-            });
-            let request =
-                &RequestBuilder::new("pathfinder/v2/query".to_string(), Method::Post, Some(json))
-                    .set_base_uri("api-partner.spotify.com")
-                    .header("User-Agent", Self::user_agent())
-                    .partner_auth();
-
-            let response: DiscographyResponse = self.load(request)?;
+            let response: DiscographyResponse = self.query(query, variables)?;
             let union = response.data.artist_union;
             let Some(section) = select(&union) else {
                 break;
@@ -1224,29 +1318,18 @@ impl WebApi {
             name: Arc<str>,
         }
 
-        let json = json!({
-            "extensions": {
-                "persistedQuery": {
-                    "version": 1,
-                    "sha256Hash": "1ac33ddab5d39a3a9c27802774e6d78b9405cc188c6f75aed007df2a32737c72"
-                }
-            },
-            "operationName": "queryArtistOverview",
-            "variables": {
-                "locale": "",
-                "uri": format!("spotify:artist:{id}"),
-            },
+        let variables = json!({
+            "locale": "",
+            "uri": format!("spotify:artist:{id}"),
         });
-        let request =
-            &RequestBuilder::new("pathfinder/v2/query".to_string(), Method::Post, Some(json))
-                .set_base_uri("api-partner.spotify.com")
-                .header("User-Agent", Self::user_agent())
-                // `api-partner` rejects the Web API OAuth token with a 403; it
-                // needs the first-party Login5 bearer + client-token.
-                .partner_auth();
         // The cache has no versioning, so the bucket name is effectively the
         // schema version: changing the shape parsed here needs a new one.
-        let result: Cached<Welcome> = self.load_cached(request, "artist-overview", id)?;
+        let result: Cached<Welcome> = self.query_cached(
+            pathfinder::ARTIST_OVERVIEW,
+            variables,
+            "artist-overview",
+            id,
+        )?;
         Ok(result.map(|welcome| {
             let union = welcome.data.artist_union;
 
@@ -1508,67 +1591,32 @@ impl WebApi {
 
     pub fn get_section(&self, section_uri: &str) -> Result<MixedView, Error> {
         let (country, time_zone) = self.get_user_info();
-        let access_token = self.access_token()?;
-
-        let json = json!({
-            "extensions": {
-                "persistedQuery": {
-                    "version": 1,
-                    "sha256Hash": "eb3fba2d388cf4fc4d696b1757a58584e9538a3b515ea742e9cc9465807340be"
-                }
-            },
-            "operationName": "homeSection",
-            "variables":  {
-                "sectionItemsLimit": 20,
-                "sectionItemsOffset": 0,
-                "sp_t": access_token,
-                "timeZone": time_zone,
-                "country": country,
-                "uri": section_uri
-            },
+        // `sp_t` is the web player's device cookie; the desktop client sends
+        // an empty one, and so does psst.
+        let variables = json!({
+            "sectionItemsLimit": 20,
+            "sectionItemsOffset": 0,
+            "sp_t": "",
+            "timeZone": time_zone,
+            "country": country,
+            "uri": section_uri
         });
-
-        let request =
-            &RequestBuilder::new("pathfinder/v2/query".to_string(), Method::Post, Some(json))
-                .set_base_uri("api-partner.spotify.com")
-                .header("User-Agent", Self::user_agent())
-                .partner_auth();
-
-        // Extract the playlists
-        self.load_and_return_home_section(request)
+        self.load_and_return_home_section(variables)
     }
 
     /// The shortcuts grid at the top of Home (DJ, Daily Mixes, recently played).
     pub fn get_home_shortcuts(&self) -> Result<Vector<HomeShortcut>, Error> {
         let (_, time_zone) = self.get_user_info();
-        let access_token = self.access_token()?;
-
-        let json = json!({
-            "extensions": {
-                "persistedQuery": {
-                    "version": 1,
-                    "sha256Hash": "e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a5910991ec898c0"
-                }
-            },
-            "operationName": "home",
-            "variables": {
-                "timeZone": time_zone,
-                "sp_t": access_token,
-                "facet": "",
-                "sectionItemsLimit": 10,
-                "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
-                "includeHomeChapterVideoCards": false,
-                "includeEpisodeContentRatingsV2": false
-            },
+        let variables = json!({
+            "timeZone": time_zone,
+            "sp_t": "",
+            "facet": "",
+            "sectionItemsLimit": 10,
+            "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+            "includeHomeChapterVideoCards": false,
+            "includeEpisodeContentRatingsV2": false
         });
-
-        let request =
-            &RequestBuilder::new("pathfinder/v2/query".to_string(), Method::Post, Some(json))
-                .set_base_uri("api-partner.spotify.com")
-                .header("User-Agent", Self::user_agent())
-                .partner_auth();
-
-        let response: HomeResponse = self.load(request).inspect_err(|e| {
+        let response: HomeResponse = self.query(pathfinder::HOME, variables).inspect_err(|e| {
             info!("Error loading home shortcuts: {e}");
         })?;
         Ok(parse_home_shortcuts(&response))
@@ -1809,26 +1857,12 @@ impl WebApi {
         offset: usize,
         limit: usize,
     ) -> Result<PartnerPlaylist, Error> {
-        let json = json!({
-            "operationName": "fetchPlaylist",
-            "variables": {
-                "uri": format!("spotify:playlist:{id}"),
-                "offset": offset,
-                "limit": limit,
-            },
-            "extensions": {
-                "persistedQuery": {
-                    "version": 1,
-                    "sha256Hash": "73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d"
-                }
-            },
+        let variables = json!({
+            "uri": format!("spotify:playlist:{id}"),
+            "offset": offset,
+            "limit": limit,
         });
-        let request =
-            &RequestBuilder::new("pathfinder/v2/query".to_string(), Method::Post, Some(json))
-                .set_base_uri("api-partner.spotify.com")
-                .header("User-Agent", Self::user_agent())
-                .partner_auth();
-        let response: FetchPlaylistResponse = self.load(request)?;
+        let response: FetchPlaylistResponse = self.query(pathfinder::FETCH_PLAYLIST, variables)?;
         Ok(response.data.playlist_v2)
     }
 

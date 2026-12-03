@@ -1,0 +1,48 @@
+//! Spotify's own GraphQL API ("pathfinder") on `api-partner.spotify.com`.
+//! It takes the session's first-party token, so it needs no Web API client.
+
+/// A persisted GraphQL query.  The server knows each query document by its
+/// hash, so a request names only the operation and the hash.  Spotify retires
+/// old hashes now and then; a stale one is answered with
+/// `PersistedQueryNotFound` or "Invalid query hash", and the current hash can
+/// be read from the web player's or desktop client's JavaScript bundle.
+#[derive(Clone, Copy, Debug)]
+pub struct Query {
+    pub name: &'static str,
+    pub hash: &'static str,
+}
+
+impl Query {
+    const fn new(name: &'static str, hash: &'static str) -> Self {
+        Self { name, hash }
+    }
+}
+
+// Albums, singles and compilations share one document, selected by the
+// operation name.
+const DISCOGRAPHY: &str = "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599";
+
+pub const ARTIST_OVERVIEW: Query = Query::new(
+    "queryArtistOverview",
+    "1ac33ddab5d39a3a9c27802774e6d78b9405cc188c6f75aed007df2a32737c72",
+);
+pub const ARTIST_ALBUMS: Query = Query::new("queryArtistDiscographyAlbums", DISCOGRAPHY);
+pub const ARTIST_SINGLES: Query = Query::new("queryArtistDiscographySingles", DISCOGRAPHY);
+pub const ARTIST_COMPILATIONS: Query =
+    Query::new("queryArtistDiscographyCompilations", DISCOGRAPHY);
+pub const ARTIST_APPEARS_ON: Query = Query::new(
+    "queryArtistAppearsOn",
+    "9a4bb7a20d6720fe52d7b47bc001cfa91940ddf5e7113761460b4a288d18a4c1",
+);
+pub const HOME: Query = Query::new(
+    "home",
+    "e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a5910991ec898c0",
+);
+pub const HOME_SECTION: Query = Query::new(
+    "homeSection",
+    "eb3fba2d388cf4fc4d696b1757a58584e9538a3b515ea742e9cc9465807340be",
+);
+pub const FETCH_PLAYLIST: Query = Query::new(
+    "fetchPlaylist",
+    "73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d",
+);
