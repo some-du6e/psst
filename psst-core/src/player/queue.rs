@@ -45,6 +45,13 @@ impl Queue {
         self.compute_positions();
     }
 
+    /// Add `items` after the end of the queue, keeping the current position.
+    pub fn append(&mut self, items: Vec<PlaybackItem>) {
+        let start = self.items.len();
+        self.items.extend(items);
+        self.positions.extend(start..self.items.len());
+    }
+
     pub fn add(&mut self, item: PlaybackItem) {
         self.user_items.push(item);
     }

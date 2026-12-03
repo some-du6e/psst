@@ -64,6 +64,12 @@ pub const PLAY_STOP: Selector = Selector::new("app.play-stop");
 pub const ADD_TO_QUEUE: Selector<(QueueEntry, PlaybackItem)> = Selector::new("app.add-to-queue");
 pub const PLAY_QUEUE_BEHAVIOR: Selector<QueueBehavior> = Selector::new("app.play-queue-behavior");
 pub const PLAY_SEEK: Selector<f64> = Selector::new("app.play-seek");
+/// Start Spotify DJ from a fresh session.
+pub const PLAY_DJ: Selector = Selector::new("app.play-dj");
+/// One DJ segment has arrived: start it (`true`) or queue it after the songs
+/// already loaded (`false`).
+pub const DJ_PAGE_LOADED: Selector<(bool, Result<crate::webapi::DjPage, String>)> =
+    Selector::new("app.dj-page-loaded");
 pub const SKIP_TO_POSITION: Selector<u64> = Selector::new("app.skip-to-position");
 
 // Sorting control

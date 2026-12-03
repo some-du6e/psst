@@ -108,6 +108,7 @@ impl Player {
     fn handle_command(&mut self, cmd: PlayerCommand) {
         match cmd {
             PlayerCommand::LoadQueue { items, position } => self.load_queue(items, position),
+            PlayerCommand::AppendToQueue { items } => self.queue.append(items),
             PlayerCommand::LoadAndPlay { item } => self.load_and_play(item),
             PlayerCommand::Preload { item } => self.preload(item),
             PlayerCommand::Pause => self.pause(),
@@ -405,6 +406,11 @@ pub enum PlayerCommand {
     LoadQueue {
         items: Vec<PlaybackItem>,
         position: usize,
+    },
+    /// Extend the loaded queue without interrupting what plays, as a radio
+    /// such as Spotify DJ does when it sends more songs.
+    AppendToQueue {
+        items: Vec<PlaybackItem>,
     },
     LoadAndPlay {
         item: PlaybackItem,

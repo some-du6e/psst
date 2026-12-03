@@ -148,6 +148,8 @@ pub enum PlaybackOrigin {
     Show(ShowLink),
     Search(Arc<str>),
     Recommendations(Arc<RecommendationsRequest>),
+    /// Spotify DJ, whose songs arrive a segment at a time.
+    Dj,
 }
 
 impl PlaybackOrigin {
@@ -160,6 +162,7 @@ impl PlaybackOrigin {
             PlaybackOrigin::Show(link) => Nav::ShowDetail(link.clone()),
             PlaybackOrigin::Search(query) => Nav::SearchResults(query.clone()),
             PlaybackOrigin::Recommendations(request) => Nav::Recommendations(request.clone()),
+            PlaybackOrigin::Dj => Nav::Home,
         }
     }
 }
@@ -174,6 +177,7 @@ impl fmt::Display for PlaybackOrigin {
             PlaybackOrigin::Show(link) => link.name.fmt(f),
             PlaybackOrigin::Search(query) => query.fmt(f),
             PlaybackOrigin::Recommendations(_) => f.write_str("Recommended"),
+            PlaybackOrigin::Dj => f.write_str("DJ"),
         }
     }
 }

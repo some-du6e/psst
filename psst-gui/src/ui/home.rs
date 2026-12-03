@@ -1,19 +1,20 @@
 use std::sync::Arc;
 
 use druid::im::Vector;
-use druid::widget::{Either, Flex, Label, Scroll};
-use druid::{widget::List, LensExt, Selector, Widget, WidgetExt};
+use druid::widget::{Either, Flex, Label, LineBreaking, Scroll};
+use druid::{widget::List, LensExt, Selector, Size, Widget, WidgetExt};
 
 use crate::data::{Artist, Ctx, HomeDetail, MixedView, Show, Shows, Track, WithCtx};
 use crate::ui::library::{LOAD_SHOWS, SAVE_SHOW, UNSAVE_SHOW};
-use crate::widget::Empty;
+use crate::cmd;
+use crate::widget::{Empty, RemoteImage};
 use crate::{
     data::AppState,
     webapi::WebApi,
     widget::{Async, MyWidgetExt},
 };
 
-use super::{album, artist, playable, show, theme, track};
+use super::{album, artist, playable, show, theme, track, utils};
 use super::{
     playlist,
     utils::{error_widget, spinner_widget},
@@ -23,6 +24,7 @@ pub const LOAD_MADE_FOR_YOU: Selector = Selector::new("app.home.load-made-for-yo
 
 pub fn home_widget() -> impl Widget<AppState> {
     Flex::column()
+        .with_child(dj_card())
         .with_child(made_for_you())
         .with_child(jump_back_in())
         .with_child(user_top_mixes())
@@ -35,6 +37,45 @@ pub fn home_widget() -> impl Widget<AppState> {
         .with_child(user_top_artists_widget())
         .with_child(simple_title_label("Your top tracks"))
         .with_child(user_top_tracks_widget())
+}
+
+/// Spotify DJ: a card that starts a fresh DJ session.
+fn dj_card() -> impl Widget<AppState> {
+    let size = theme::grid(16.0);
+    let cover = RemoteImage::new(utils::placeholder_widget(), |_: &AppState, _| {
+        Some("https://lexicon-assets.spotifycdn.com/DJ-Beta-CoverArt-300.jpg".into())
+    })
+    .fix_size(size, size)
+    .clip(Size::new(size, size).to_rounded_rect(4.0));
+    let text = Flex::column()
+        .with_child(
+            Label::new("DJ")
+                .with_font(theme::UI_FONT_MEDIUM)
+                .fix_width(size)
+                .align_left(),
+        )
+        .with_spacer(2.0)
+        .with_child(
+            Label::new("All kinds of music, picked by your own AI DJ.")
+                .with_line_break_mode(LineBreaking::WordWrap)
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .with_text_size(theme::TEXT_SIZE_SMALL)
+                .fix_width(size)
+                .align_left(),
+        );
+    Flex::column()
+        .with_default_spacer()
+        .with_child(
+            Flex::column()
+                .with_child(cover)
+                .with_default_spacer()
+                .with_child(text)
+                .padding(theme::grid(1.0))
+                .link()
+                .rounded(theme::BUTTON_BORDER_RADIUS)
+                .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_DJ))
+                .align_left(),
+        )
 }
 
 fn simple_title_label(title: &str) -> impl Widget<AppState> {

@@ -30,9 +30,10 @@ use crate::{
     data::Nav,
     data::{
         AppState, Config, NowPlaying, Playable, Playback, PlaybackOrigin, PlaybackState,
-        QueueBehavior, QueueEntry,
+        QueueBehavior, QueueEntry, Track,
     },
     ui::lyrics,
+    webapi::WebApi,
 };
 
 pub struct PlaybackController {
@@ -45,6 +46,11 @@ pub struct PlaybackController {
     startup: bool,
     restored: bool,
     resume_at: Option<(ItemId, Duration)>,
+    /// Where DJ's next segment is, while DJ plays, and whether it is being
+    /// fetched already.
+    dj_next: Option<Arc<str>>,
+    dj_fetching: bool,
+    event_sink: Option<ExtEventSink>,
 }
 fn init_scrobbler_instance(data: &AppState) -> Option<Scrobbler> {
     if data.config.lastfm_enable {
@@ -73,6 +79,13 @@ fn init_scrobbler_instance(data: &AppState) -> Option<Scrobbler> {
 }
 
 impl PlaybackController {
+    fn dj_active(&self, data: &AppState) -> bool {
+        data.playback
+            .queue
+            .last()
+            .is_some_and(|entry| matches!(entry.origin, PlaybackOrigin::Dj))
+    }
+
     pub fn new() -> Self {
         Self {
             sender: None,
@@ -84,6 +97,9 @@ impl PlaybackController {
             startup: true,
             restored: false,
             resume_at: None,
+            dj_next: None,
+            dj_fetching: false,
+            event_sink: None,
         }
     }
 
@@ -111,6 +127,7 @@ impl PlaybackController {
             .ok();
 
         self.sender = Some(player.sender());
+        self.event_sink = Some(event_sink.clone());
         self.thread = Some(thread::spawn(move || {
             Self::service_events(player, event_sink, widget_id);
         }));
@@ -328,6 +345,45 @@ impl PlaybackController {
         }
     }
 
+    /// Fetch a DJ segment off the UI thread; `start` replaces the queue with
+    /// it, otherwise it is appended.
+    fn fetch_dj_page(&mut self, widget_id: WidgetId, start: bool) {
+        let Some(sink) = self.event_sink.clone() else {
+            return;
+        };
+        if self.dj_fetching {
+            return;
+        }
+        let next = if start { None } else { self.dj_next.clone() };
+        if !start && next.is_none() {
+            return;
+        }
+        self.dj_fetching = true;
+        thread::spawn(move || {
+            let result = WebApi::global()
+                .get_dj_page(next.as_deref())
+                .map_err(|err| err.to_string());
+            let _ = sink.submit_command(cmd::DJ_PAGE_LOADED, (start, result), widget_id);
+        });
+    }
+
+    /// DJ's songs are appended to both the player's queue and the shown one,
+    /// so DJ carries on past the end of a segment.
+    fn append_to_queue(&mut self, data: &mut AppState, tracks: &Vector<Arc<Track>>) {
+        let items: Vec<PlaybackItem> = tracks
+            .iter()
+            .map(|track| PlaybackItem {
+                item_id: track.id.0,
+                norm_level: NormalizationLevel::Track,
+            })
+            .collect();
+        self.send(PlayerEvent::Command(PlayerCommand::AppendToQueue { items }));
+        data.playback.queue.extend(tracks.iter().map(|track| QueueEntry {
+            item: Playable::Track(track.clone()),
+            origin: PlaybackOrigin::Dj,
+        }));
+    }
+
     fn play(&mut self, items: &Vector<QueueEntry>, position: usize) {
         let playback_items = items.iter().map(|queued| PlaybackItem {
             item_id: queued.item.id(),
@@ -484,6 +540,15 @@ where
                 self.report_now_playing(&data.playback);
 
                 if let Some(queued) = data.queued_entry(*item) {
+                    if matches!(queued.origin, PlaybackOrigin::Dj)
+                        && data
+                            .playback
+                            .queue
+                            .last()
+                            .is_some_and(|last| last.item.id() == *item)
+                    {
+                        self.fetch_dj_page(ctx.widget_id(), false);
+                    }
                     data.start_playback(queued.item, queued.origin, progress);
                     self.update_media_control_playback(&data.playback);
                     self.update_media_control_metadata(&data.playback);
@@ -538,7 +603,39 @@ where
                 }
                 ctx.set_handled();
             }
+            Event::Command(cmd) if cmd.is(cmd::PLAY_DJ) => {
+                self.dj_next = None;
+                self.dj_fetching = false;
+                self.fetch_dj_page(ctx.widget_id(), true);
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::DJ_PAGE_LOADED) => {
+                let (start, result) = cmd.get_unchecked(cmd::DJ_PAGE_LOADED);
+                self.dj_fetching = false;
+                match result {
+                    Ok(page) if !page.tracks.is_empty() => {
+                        self.dj_next = page.next.clone();
+                        if *start {
+                            data.playback.queue = page
+                                .tracks
+                                .iter()
+                                .map(|track| QueueEntry {
+                                    item: Playable::Track(track.clone()),
+                                    origin: PlaybackOrigin::Dj,
+                                })
+                                .collect();
+                            self.play(&data.playback.queue, 0);
+                        } else if self.dj_active(data) {
+                            self.append_to_queue(data, &page.tracks);
+                        }
+                    }
+                    Ok(_) => data.error_alert("DJ has nothing to play right now."),
+                    Err(err) => data.error_alert(format!("Couldn't start DJ: {err}")),
+                }
+                ctx.set_handled();
+            }
             Event::Command(cmd) if cmd.is(cmd::PLAY_TRACKS) => {
+                self.dj_next = None;
                 let payload = cmd.get_unchecked(cmd::PLAY_TRACKS);
                 data.playback.queue = payload
                     .items

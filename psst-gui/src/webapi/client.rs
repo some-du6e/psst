@@ -18,6 +18,7 @@ use itertools::Itertools;
 use log::info;
 use parking_lot::Mutex;
 use psst_core::{
+    item_id::{ItemId, ItemIdType},
     oauth::{self, WebApiToken},
     session::{
         client_token::{ClientTokenProvider, ClientTokenProviderHandle},
@@ -2220,5 +2221,199 @@ impl RequestBuilder {
             );
         }
         url
+    }
+}
+
+/// Spotify DJ. DJ is a playlist only in name: the Spotify apps read its
+/// `lexicon_context_url` attribute and load the songs from Spotify's DJ
+/// session service instead, one short segment at a time.
+pub const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+const DJ_FIRST_PAGE: &str =
+    "lexicon-session-provider/context-resolve/v2/session?contextUri=spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+
+/// One segment of DJ: its songs, in order, and where the next segment is.
+#[derive(Clone, Debug)]
+pub struct DjPage {
+    pub tracks: Vector<Arc<Track>>,
+    pub next: Option<Arc<str>>,
+}
+
+#[derive(Deserialize)]
+struct DjSession {
+    #[serde(default)]
+    pages: Vec<DjSessionPage>,
+}
+
+#[derive(Deserialize)]
+struct DjSessionPage {
+    #[serde(default)]
+    next_page_url: Option<String>,
+    #[serde(default)]
+    tracks: Vec<DjSessionTrack>,
+}
+
+#[derive(Deserialize)]
+struct DjSessionTrack {
+    uri: String,
+}
+
+// The subset of `metadata/4/track` that a queue row needs.
+#[derive(Deserialize)]
+struct MetadataTrack {
+    #[serde(default)]
+    name: Arc<str>,
+    album: Option<MetadataAlbum>,
+    #[serde(default)]
+    artist: Vec<MetadataArtist>,
+    #[serde(default)]
+    number: usize,
+    #[serde(default)]
+    disc_number: usize,
+    #[serde(default)]
+    duration: u64,
+    #[serde(default)]
+    explicit: bool,
+    #[serde(default)]
+    popularity: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct MetadataAlbum {
+    gid: String,
+    #[serde(default)]
+    name: Arc<str>,
+    cover_group: Option<MetadataCoverGroup>,
+}
+
+#[derive(Deserialize)]
+struct MetadataCoverGroup {
+    #[serde(default)]
+    image: Vec<MetadataImage>,
+}
+
+#[derive(Deserialize)]
+struct MetadataImage {
+    file_id: String,
+    width: Option<usize>,
+    height: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct MetadataArtist {
+    gid: String,
+    #[serde(default)]
+    name: Arc<str>,
+}
+
+/// Base62 for a hex `gid`, as `metadata/4` names albums and artists.
+fn gid_to_base62(gid: &str, id_type: ItemIdType) -> Arc<str> {
+    ItemId::from_base16(gid, id_type)
+        .map(|id| id.to_base62())
+        .unwrap_or_default()
+        .into()
+}
+
+impl WebApi {
+    /// Read one DJ segment: `url` is a segment's `next_page_url`, or `None`
+    /// for a fresh session.
+    pub fn get_dj_page(&self, url: Option<&str>) -> Result<DjPage, Error> {
+        let path = url
+            .map(|url| url.trim_start_matches("hm://").to_string())
+            .unwrap_or_else(|| DJ_FIRST_PAGE.to_string());
+        let request = &RequestBuilder::new(path, Method::Get, None)
+            .set_base_uri("spclient.wg.spotify.com")
+            .header("Accept", "application/json")
+            .partner_auth();
+        let session: DjSession = self.load(request)?;
+        let page = session
+            .pages
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::WebApiError("DJ sent no songs".to_string()))?;
+        let ids: Vec<String> = page
+            .tracks
+            .iter()
+            .filter_map(|track| track.uri.strip_prefix("spotify:track:").map(str::to_string))
+            .collect();
+        // A segment is a handful of songs, so read their details side by side.
+        let tracks = std::thread::scope(|scope| {
+            let handles: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(pos, id)| scope.spawn(move || self.get_track_metadata(id, pos)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| match handle.join() {
+                    Ok(Ok(track)) => Some(track),
+                    Ok(Err(err)) => {
+                        log::warn!("skipping a DJ song without details: {err}");
+                        None
+                    }
+                    Err(_) => None,
+                })
+                .collect()
+        });
+        Ok(DjPage {
+            tracks,
+            next: page.next_page_url.map(Arc::from),
+        })
+    }
+
+    /// A track's details from Spotify's own metadata service, which needs
+    /// only the account's session, not a Web API client.
+    pub fn get_track_metadata(&self, id: &str, track_pos: usize) -> Result<Arc<Track>, Error> {
+        let item_id = ItemId::from_base62(id, ItemIdType::Track)
+            .ok_or_else(|| Error::WebApiError(format!("invalid track id {id}")))?;
+        let request = &RequestBuilder::new(
+            format!("metadata/4/track/{}", item_id.to_base16()),
+            Method::Get,
+            None,
+        )
+        .set_base_uri("spclient.wg.spotify.com")
+        .query("market", "from_token")
+        .header("Accept", "application/json")
+        .partner_auth();
+        let meta: MetadataTrack = self.load(request)?;
+        Ok(Arc::new(Track {
+            id: TrackId(item_id),
+            name: meta.name,
+            album: meta.album.map(|album| AlbumLink {
+                id: gid_to_base62(&album.gid, ItemIdType::Unknown),
+                name: album.name,
+                images: album
+                    .cover_group
+                    .map(|group| {
+                        group
+                            .image
+                            .into_iter()
+                            .map(|image| Image {
+                                url: format!("https://i.scdn.co/image/{}", image.file_id).into(),
+                                width: image.width,
+                                height: image.height,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }),
+            artists: meta
+                .artist
+                .into_iter()
+                .map(|artist| ArtistLink {
+                    id: gid_to_base62(&artist.gid, ItemIdType::Unknown),
+                    name: artist.name,
+                })
+                .collect(),
+            duration: Duration::from_millis(meta.duration),
+            disc_number: meta.disc_number,
+            track_number: meta.number,
+            explicit: meta.explicit,
+            is_local: false,
+            local_path: None,
+            is_playable: Some(true),
+            popularity: meta.popularity,
+            track_pos,
+            lyrics: None,
+        }))
     }
 }
