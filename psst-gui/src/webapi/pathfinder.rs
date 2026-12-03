@@ -46,3 +46,7 @@ pub const FETCH_PLAYLIST: Query = Query::new(
     "fetchPlaylist",
     "73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d",
 );
+pub const LIBRARY: Query = Query::new(
+    "libraryV3",
+    "83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c",
+);

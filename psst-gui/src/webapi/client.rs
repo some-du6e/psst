@@ -1690,8 +1690,8 @@ struct PartnerPlaylist {
     owner_v2: Option<PartnerOwner>,
     #[serde(default)]
     collaborative: bool,
-    #[serde(default)]
-    content: PartnerContent,
+    // Only `fetchPlaylist` sends the items; library and search lists don't.
+    content: Option<PartnerContent>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1728,22 +1728,64 @@ struct PartnerContentItem {
     item_v2: Option<PartnerItem>,
 }
 
-// Episodes and local files fall into `Unsupported` instead of failing the page.
+// Episodes fall into `Unsupported` instead of failing the page.
 #[derive(Deserialize)]
 #[serde(tag = "__typename")]
 enum PartnerItem {
     #[serde(rename = "TrackResponseWrapper")]
     Track { data: Box<PartnerTrack> },
+    #[serde(rename = "LocalTrackResponseWrapper")]
+    LocalTrack { data: PartnerLocalTrack },
     #[serde(other)]
     Unsupported,
 }
 
+// A file from the user's own computer, which Spotify only knows by its tags.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerLocalTrack {
+    #[serde(default)]
+    name: Arc<str>,
+    album_name: Option<Arc<str>>,
+    artist_name: Option<Arc<str>>,
+    local_track_duration: Option<PartnerDuration>,
+}
+
+impl PartnerLocalTrack {
+    /// The shape `LocalTrackManager::find_local_track` matches on.
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "name": self.name,
+            "album": self.album_name.as_ref().map(|name| json!({ "name": name })),
+            "artists": self
+                .artist_name
+                .iter()
+                .map(|name| json!({ "name": name }))
+                .collect::<Vec<_>>(),
+            "duration_ms": self
+                .local_track_duration
+                .as_ref()
+                .map_or(0, |d| d.total_milliseconds),
+            "disc_number": 0,
+            "track_number": 0,
+            "explicit": false,
+            "is_local": true,
+            "popularity": null,
+        })
+    }
+}
+
+// A track in any pathfinder response.  Playlists call the duration
+// `trackDuration`, everything else `duration`.  Saved tracks leave out `uri`;
+// their wrapper has it as `_uri` instead.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PartnerTrack {
+    #[serde(default)]
     uri: String,
     #[serde(default)]
     name: Arc<str>,
+    #[serde(alias = "duration")]
     track_duration: Option<PartnerDuration>,
     album_of_track: Option<PartnerAlbum>,
     #[serde(default)]
@@ -1797,7 +1839,7 @@ impl PartnerPlaylist {
                     .collect(),
             ),
             description: sanitize_html_string(self.description.as_deref().unwrap_or_default()),
-            track_count: Some(self.content.total_count),
+            track_count: self.content.as_ref().map(|content| content.total_count),
             owner: self.owner_v2.as_ref().map_or_else(
                 || PublicUser {
                     id: "".into(),
@@ -1846,8 +1888,84 @@ impl PartnerTrack {
     }
 }
 
+// `libraryV3` response: one page of the user's library, of one kind.
+#[derive(Deserialize)]
+struct LibraryResponse {
+    data: LibraryData,
+}
+
+#[derive(Deserialize)]
+struct LibraryData {
+    me: LibraryMe,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryMe {
+    library_v3: LibraryPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryPage {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    items: Vec<LibraryItem>,
+}
+
+#[derive(Deserialize)]
+struct LibraryItem {
+    item: LibraryItemWrapper,
+}
+
+#[derive(Deserialize)]
+struct LibraryItemWrapper {
+    data: LibraryEntity,
+}
+
+// Liked Songs, folders and anything unavailable fall into `Other`.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum LibraryEntity {
+    Playlist(PartnerPlaylist),
+    #[serde(other)]
+    Other,
+}
+
 /// Playlist endpoints.
 impl WebApi {
+    /// Every item in one section of the user's library.  `filter` is the
+    /// section's name in Spotify's library view, like "Playlists".
+    fn library_items(&self, filter: &str) -> Result<Vec<LibraryEntity>, Error> {
+        const PAGE: usize = 50;
+
+        let mut items = Vec::new();
+        let mut offset = 0;
+        loop {
+            let variables = json!({
+                "filters": [filter],
+                "order": null,
+                "textFilter": null,
+                "features": [],
+                "limit": PAGE,
+                "offset": offset,
+                "flatten": true,
+                "expandedFolders": [],
+                "folderUri": null,
+                "includeFoldersWhenFlattening": false,
+            });
+            let response: LibraryResponse = self.query(pathfinder::LIBRARY, variables)?;
+            let page = response.data.me.library_v3;
+            let count = page.items.len();
+            items.extend(page.items.into_iter().map(|item| item.item.data));
+            offset += PAGE;
+            if count == 0 || offset >= page.total_count.min(self.paginated_limit) {
+                break Ok(items);
+            }
+        }
+    }
+
     /// Read one page of a playlist through pathfinder.  Development-mode apps
     /// get a 404 for Spotify-generated playlists and a 403 for other users'
     /// playlists on the Web API, but pathfinder serves both.
@@ -1873,25 +1991,39 @@ impl WebApi {
         let mut offset = 0;
         loop {
             let playlist = self.fetch_playlist(id, offset, PAGE)?;
-            for item in &playlist.content.items {
-                if let Some(PartnerItem::Track { data }) = &item.item_v2 {
-                    tracks.extend(data.to_track(tracks.len()).map(Arc::new));
-                }
+            let content = playlist.content.unwrap_or_default();
+            for item in &content.items {
+                let track = match &item.item_v2 {
+                    Some(PartnerItem::Track { data }) => data.to_track(tracks.len()).map(Arc::new),
+                    Some(PartnerItem::LocalTrack { data }) => self
+                        .local_track_manager
+                        .lock()
+                        .find_local_track(data.to_json())
+                        .map(|mut track| {
+                            Arc::make_mut(&mut track).track_pos = tracks.len();
+                            track
+                        }),
+                    _ => None,
+                };
+                tracks.extend(track);
             }
             offset += PAGE;
-            if playlist.content.items.is_empty()
-                || offset >= playlist.content.total_count.min(self.paginated_limit)
-            {
+            if content.items.is_empty() || offset >= content.total_count.min(self.paginated_limit) {
                 break Ok(tracks);
             }
         }
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-a-list-of-current-users-playlists
+    /// The playlists in the user's library, most recently played first.
     pub fn get_playlists(&self) -> Result<Vector<Playlist>, Error> {
-        let request = &RequestBuilder::new("v1/me/playlists", Method::Get, None);
-        let result: Vector<Playlist> = self.load_all_pages(request)?;
-        Ok(result)
+        Ok(self
+            .library_items("Playlists")?
+            .into_iter()
+            .filter_map(|entity| match entity {
+                LibraryEntity::Playlist(playlist) => Some(playlist.to_playlist()),
+                _ => None,
+            })
+            .collect())
     }
 
     pub fn follow_playlist(&self, id: &str) -> Result<(), Error> {
@@ -1908,62 +2040,12 @@ impl WebApi {
         Ok(())
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-playlist
     pub fn get_playlist(&self, id: &str) -> Result<Playlist, Error> {
-        let request = &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None);
-        match self.load(request) {
-            Err(Error::WebApiStatus(403 | 404)) => Ok(self.fetch_playlist(id, 0, 1)?.to_playlist()),
-            result => result,
-        }
+        Ok(self.fetch_playlist(id, 0, 1)?.to_playlist())
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-playlist-items
     pub fn get_playlist_tracks(&self, id: &str) -> Result<Vector<Arc<Track>>, Error> {
-        #[derive(Clone, Deserialize)]
-        struct PlaylistItem {
-            #[serde(default)]
-            item: Option<OptionalTrack>,
-            #[serde(default)]
-            track: Option<OptionalTrack>,
-        }
-
-        // Spotify API likes to return _really_ bogus data for local tracks. Much better
-        // would be to ignore parsing this completely if `is_local` is true, but this
-        // will do as well.
-        #[derive(Clone, Deserialize)]
-        #[serde(untagged)]
-        enum OptionalTrack {
-            Track(Arc<Track>),
-            Json(serde_json::Value),
-        }
-
-        let request = &RequestBuilder::new(format!("v1/playlists/{id}/items"), Method::Get, None)
-            .query("market", "from_token")
-            .query("additional_types", "track");
-
-        let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
-            Err(Error::WebApiStatus(403 | 404)) => return self.fetch_playlist_tracks(id),
-            result => result?,
-        };
-
-        let local_track_manager = self.local_track_manager.lock();
-
-        Ok(result
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let track_source = item.item.or(item.track);
-                let mut track = match track_source {
-                    Some(OptionalTrack::Track(track)) => track,
-                    Some(OptionalTrack::Json(json)) => {
-                        local_track_manager.find_local_track(json)?
-                    }
-                    None => return None,
-                };
-                Arc::make_mut(&mut track).track_pos = index;
-                Some(track)
-            })
-            .collect())
+        self.fetch_playlist_tracks(id)
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/change-playlist-details
