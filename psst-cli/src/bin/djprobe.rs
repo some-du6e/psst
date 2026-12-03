@@ -47,7 +47,13 @@ fn main() {
             .header("Authorization", &format!("Bearer {token}"))
             .header("client-token", &client_token)
             .header("Accept", accept)
-            .header("App-Platform", "Win32_x86_64")
+            .header(
+                "User-Agent",
+                &format!(
+                    "Spotify/{} Win32/0 (psst/0.1.0)",
+                    psst_core::system_info::SPOTIFY_SEMANTIC_VERSION
+                ),
+            )
             .call()
             .expect("request");
         let mut body = Vec::new();
@@ -65,7 +71,13 @@ fn main() {
             .post(url)
             .header("Authorization", &format!("Bearer {token}"))
             .header("client-token", &client_token)
-            .header("App-Platform", "Win32_x86_64")
+            .header(
+                "User-Agent",
+                &format!(
+                    "Spotify/{} Win32/0 (psst/0.1.0)",
+                    psst_core::system_info::SPOTIFY_SEMANTIC_VERSION
+                ),
+            )
             .header("Content-Type", "application/json")
             .send(json.to_string())
             .expect("request");
@@ -164,7 +176,13 @@ fn main() {
             .post(&format!("{sp}/{path}"))
             .header("Authorization", &format!("Bearer {token}"))
             .header("client-token", &client_token)
-            .header("App-Platform", "Win32_x86_64")
+            .header(
+                "User-Agent",
+                &format!(
+                    "Spotify/{} Win32/0 (psst/0.1.0)",
+                    psst_core::system_info::SPOTIFY_SEMANTIC_VERSION
+                ),
+            )
             .header("Content-Type", ctype)
             .header("Accept", "application/x-protobuf")
             .send(&tts[..])
