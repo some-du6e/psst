@@ -199,6 +199,72 @@ fn main() {
             }
         }
     }
+    // Response captures for the no-Client-ID migration. Each op's body is
+    // saved to %TEMP%\psst-capture\<op>.json for writing parsers.
+    let cap = std::env::temp_dir().join("psst-capture");
+    let _ = std::fs::create_dir_all(&cap);
+    let gql = |op: &str, hash: &str, vars: serde_json::Value| {
+        let body = post(
+            "https://api-partner.spotify.com/pathfinder/v2/query",
+            serde_json::json!({"operationName":op,"variables":vars,
+                "extensions":{"persistedQuery":{"version":1,"sha256Hash":hash}}}),
+        );
+        let _ = std::fs::write(cap.join(format!("{op}.json")), &body);
+    };
+    gql(
+        "searchDesktop",
+        "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03",
+        serde_json::json!({"searchTerm":"the wombats","offset":0,"limit":10,"numberOfTopResults":5,"includeAudiobooks":false,"includeArtistHasConcertsField":false,"includePreReleases":false,"includeLocalConcertsField":false,"includeAuthors":false,"includeEpisodeContentRatingsV2":false}),
+    );
+    gql(
+        "searchTracks",
+        "b02683192a98dde7966b5e6655a79eeb62713eab703eda990cbf8f6bfc6fa5ea",
+        serde_json::json!({"searchTerm":"the wombats","offset":0,"limit":10,"numberOfTopResults":5,"includeAudiobooks":false,"includePreReleases":false,"includeAuthors":false}),
+    );
+    gql(
+        "profileAttributes",
+        "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0",
+        serde_json::json!({}),
+    );
+    gql(
+        "userTopContent",
+        "61b7353d3625780022dbc63d459eb64cd609e7e5e2a820f9160d65030efe2e15",
+        serde_json::json!({"includeTopArtists":true,"topArtistsInput":{"offset":0,"limit":10,"sortBy":"AFFINITY","timeRange":"SHORT_TERM"},"includeTopTracks":true,"topTracksInput":{"offset":0,"limit":10,"sortBy":"AFFINITY","timeRange":"SHORT_TERM"}}),
+    );
+    gql(
+        "fetchLibraryTracks",
+        "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
+        serde_json::json!({"offset":0,"limit":5}),
+    );
+    for filter in ["Albums", "Artists", "Playlists", "Podcasts & Shows"] {
+        let body = post(
+            "https://api-partner.spotify.com/pathfinder/v2/query",
+            serde_json::json!({"operationName":"libraryV3","variables":{"filters":[filter],"order":null,"textFilter":null,"features":["LIKED_SONGS","YOUR_EPISODES"],"limit":5,"offset":0,"flatten":true,"expandedFolders":[],"folderUri":null,"includeFoldersWhenFlattening":true},
+                "extensions":{"persistedQuery":{"version":1,"sha256Hash":"83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c"}}}),
+        );
+        let _ = std::fs::write(
+            cap.join(format!(
+                "libraryV3-{}.json",
+                filter.replace(' ', "").replace('&', "")
+            )),
+            &body,
+        );
+    }
+    gql(
+        "getAlbum",
+        "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+        serde_json::json!({"uri":"spotify:album:4Y0iT0IBtTzZ9HD5mo7dxD","locale":"","offset":0,"limit":5}),
+    );
+    gql(
+        "queryShowMetadataV2",
+        "7bf63b90dd8f0390e0973bf9ad40ee340732153ee45d942d251183aaa35d4714",
+        serde_json::json!({"uri":"spotify:show:4rOoJ6Egrf8K2IrywzwOMk","includeContentCapabilityTrait":false,"includeEpisodeContentRatingsV2":false}),
+    );
+    gql(
+        "queryPodcastEpisodes",
+        "3539d746cf882f3909660de40b4ef472b3f5893a0761d617c282541de5d412c5",
+        serde_json::json!({"uri":"spotify:show:4rOoJ6Egrf8K2IrywzwOMk","offset":0,"limit":3,"includeEpisodeContentRatingsV2":false}),
+    );
     if let Ok(extra) = env::var("DJ_URL") {
         get(
             &extra.replace("hm://", &format!("{sp}/")),
