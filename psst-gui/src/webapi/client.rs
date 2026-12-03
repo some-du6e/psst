@@ -192,8 +192,16 @@ impl WebApi {
             }
         }
         Err(Error::WebApiError(
-            "No valid Web API token available. Did you enable Web API for the Spotify Developer Client?".to_string(),
+            "Recommendations need a Spotify Developer Client ID. Add one in Preferences and log \
+             in again."
+                .to_string(),
         ))
+    }
+
+    /// Whether the user has logged in with their own Spotify Developer Client
+    /// ID, which only Recommendations need.
+    pub fn has_webapi_token(&self) -> bool {
+        self.webapi_token.lock().is_some()
     }
 
     fn request(&self, request: &RequestBuilder) -> Result<Response<Body>, Error> {
@@ -2737,7 +2745,9 @@ impl WebApi {
     }
 }
 
-/// Recommendation endpoints.
+/// Recommendation endpoints.  Spotify's own API has no equivalent with tunable
+/// audio features, so this is the one call left on the public Web API, and
+/// it needs the user's Developer Client ID.
 impl WebApi {
     // https://developer.spotify.com/documentation/web-api/reference/get-recommendations
     pub fn get_recommendations(

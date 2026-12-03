@@ -17,6 +17,7 @@ use crate::{
         QueueEntry, RecommendationsRequest, Track,
     },
     ui::playlist,
+    webapi::WebApi,
     widget::{fill_between::FillBetween, icons, Empty, MyWidgetExt, RemoteImage},
 };
 
@@ -265,15 +266,18 @@ pub fn track_menu(
         );
     }
 
-    menu = menu.entry(
-        MenuItem::new(
-            LocalizedString::new("menu-item-show-recommended")
-                .with_placeholder("Show Similar Tracks"),
-        )
-        .command(cmd::NAVIGATE.with(Nav::Recommendations(Arc::new(
-            RecommendationsRequest::for_track(track.id),
-        )))),
-    );
+    // Recommendations need the optional Developer Client ID.
+    if WebApi::global().has_webapi_token() {
+        menu = menu.entry(
+            MenuItem::new(
+                LocalizedString::new("menu-item-show-recommended")
+                    .with_placeholder("Show Similar Tracks"),
+            )
+            .command(cmd::NAVIGATE.with(Nav::Recommendations(Arc::new(
+                RecommendationsRequest::for_track(track.id),
+            )))),
+        );
+    }
 
     menu = menu.entry(
         MenuItem::new(
