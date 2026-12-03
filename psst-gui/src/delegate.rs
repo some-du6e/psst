@@ -184,9 +184,9 @@ impl AppDelegate<AppState> for Delegate {
             if let Some(token) = token {
                 data.config.store_webapi_token(token.clone());
             } else {
+                // Only Recommendations used it, so the rest of the app keeps
+                // working; logging in again gets a new one.
                 data.config.clear_webapi_token();
-                ctx.submit_command(cmd::CLOSE_ALL_WINDOWS);
-                ctx.submit_command(cmd::SHOW_ACCOUNT_SETUP);
             }
             data.config.save();
             Handled::Yes

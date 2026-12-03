@@ -69,8 +69,8 @@ fn main() {
 
     let delegate;
     let launcher;
-    // Nearly every view needs the Web API, so log in again without a token.
-    if state.config.has_credentials() && state.config.webapi_token_value().is_some() {
+    // Only Recommendations need a Web API token, so a session is enough.
+    if state.config.has_credentials() {
         let window = ui::main_window(&state.config);
         delegate = Delegate::with_main(window.id);
         launcher = AppLauncher::with_window(window).configure_env(ui::theme::setup);

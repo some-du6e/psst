@@ -375,13 +375,15 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
                 Flex::column()
                     .cross_axis_alignment(CrossAxisAlignment::Start)
                     .with_child(
-                        Label::new("Spotify Developer Client ID").with_font(theme::UI_FONT_MEDIUM),
+                        Label::new("Spotify Developer Client ID (optional)")
+                            .with_font(theme::UI_FONT_MEDIUM),
                     )
                     .with_spacer(theme::grid(1.0))
                     .with_child(
                         Label::new(
-                            "Register at developer.spotify.com/dashboard and create an app. \
-                             Set the redirect URI to http://127.0.0.1:8888/login",
+                            "Only needed for Recommendations; everything else works without \
+                             it. To use one, register at developer.spotify.com/dashboard, create \
+                             an app and set its redirect URI to http://127.0.0.1:8888/login",
                         )
                         .with_text_color(theme::PLACEHOLDER_COLOR)
                         .with_line_break_mode(LineBreaking::WordWrap),
@@ -389,7 +391,7 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
                     .with_spacer(theme::grid(1.0))
                     .with_child(
                         TextBox::new()
-                            .with_placeholder("Paste your Client ID here")
+                            .with_placeholder("Client ID (optional)")
                             .fix_width(theme::grid(40.0))
                             .lens(AppState::config.then(Config::webapi_client_id).map(
                                 |opt: &Option<String>| opt.clone().unwrap_or_default(),
@@ -601,21 +603,13 @@ impl Authenticate {
     }
 
     // Helper method to simplify Spotify authentication flow.
-    // Performs two back-to-back OAuth flows:
-    // 1. Shannon session OAuth (official Spotify Client ID) - for playback
-    // 2. Web API OAuth (user-provided Client ID) - for Web API calls
+    // Performs up to two back-to-back OAuth flows:
+    // 1. Shannon session OAuth (official Spotify Client ID) - for playback and
+    //    every view, through Spotify's own APIs
+    // 2. Web API OAuth (user-provided Client ID), only if one was entered -
+    //    for Recommendations, the one view left on the public Web API
     fn start_spotify_auth(&mut self, ctx: &mut EventCtx, data: &mut AppState) {
-        // Validate that a Web API Client ID has been provided
-        let webapi_client_id = match data.config.webapi_client_id_value() {
-            Some(id) => id.to_string(),
-            None => {
-                data.preferences.auth.result.reject(
-                    (),
-                    "Please enter your Spotify Developer Client ID first.".to_string(),
-                );
-                return;
-            }
-        };
+        let webapi_client_id = data.config.webapi_client_id_value().map(String::from);
 
         // Set authentication to in-progress state
         data.preferences.auth.result.defer_default();
@@ -623,9 +617,6 @@ impl Authenticate {
         // Generate auth URL and store PKCE verifier for the first (session) OAuth
         let (auth_url, pkce_verifier) = oauth::generate_session_auth_url(8888);
         let config = data.preferences.auth.session_config();
-
-        // Clone client ID for use in the spawned thread
-        let client_id = webapi_client_id.clone();
 
         // Spawn authentication thread
         self.spotify_thread = Authenticate::spawn_auth_thread(
@@ -666,8 +657,10 @@ impl Authenticate {
                     credentials.ok_or_else(|| "Authentication retries exceeded".to_string())?;
 
                 // ── Step 2: Web API OAuth (user-provided Client ID) ────────
-                // This gives us a separate token for Web API calls, avoiding
-                // 429 rate-limit errors from Spotify's official Client ID.
+                // Optional: this token only serves Recommendations.
+                let Some(client_id) = webapi_client_id else {
+                    return Ok((credentials, None));
+                };
                 log::info!("Session auth complete. Starting Web API OAuth flow...");
                 let (webapi_auth_url, webapi_pkce_verifier) =
                     oauth::generate_webapi_auth_url(&client_id, 8888);
@@ -690,7 +683,7 @@ impl Authenticate {
                          http://127.0.0.1:8888/login as its redirect URI."
                     )
                 })?;
-                Ok((credentials, webapi_token))
+                Ok((credentials, Some(webapi_token)))
             },
             Self::SPOTIFY_RESPONSE,
             self.spotify_thread.take(),
@@ -711,7 +704,7 @@ impl Authenticate {
     pub const SPOTIFY_REQUEST: Selector =
         Selector::new("app.preferences.spotify.authenticate-request");
     pub const SPOTIFY_RESPONSE: Selector<
-        Result<(Credentials, psst_core::oauth::WebApiToken), String>,
+        Result<(Credentials, Option<psst_core::oauth::WebApiToken>), String>,
     > = Selector::new("app.preferences.spotify.authenticate-response");
 
     // Selector for initializing fields
@@ -814,10 +807,13 @@ impl<W: Widget<AppState>> Controller<AppState, W> for Authenticate {
                             proxy_url: Config::proxy(),
                         });
                         data.config.store_credentials(credentials.clone());
-                        data.config.store_webapi_token(webapi_token.clone());
+                        match webapi_token {
+                            Some(token) => data.config.store_webapi_token(token.clone()),
+                            None => data.config.clear_webapi_token(),
+                        }
                         crate::webapi::WebApi::global().set_webapi_credentials(
                             data.config.webapi_client_id_value().map(String::from),
-                            Some(webapi_token.clone()),
+                            webapi_token.clone(),
                         );
                         data.config.save();
                         data.preferences.auth.result.resolve((), ());
