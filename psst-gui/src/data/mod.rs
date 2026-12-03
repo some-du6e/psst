@@ -136,6 +136,7 @@ impl AppState {
                 results: Promise::Empty,
             },
             home_detail: HomeDetail {
+                shortcuts: Promise::Empty,
                 made_for_you: Promise::Empty,
                 user_top_mixes: Promise::Empty,
                 best_of_artists: Promise::Empty,
@@ -596,6 +597,7 @@ pub type WithCtx<T> = Ctx<Arc<CommonCtx>, T>;
 
 #[derive(Clone, Data, Lens)]
 pub struct HomeDetail {
+    pub shortcuts: Promise<Vector<HomeShortcut>>,
     pub made_for_you: Promise<MixedView>,
     pub user_top_mixes: Promise<MixedView>,
     pub best_of_artists: Promise<MixedView>,
@@ -606,6 +608,21 @@ pub struct HomeDetail {
     pub jump_back_in: Promise<MixedView>,
     pub user_top_tracks: Promise<Vector<Arc<Track>>>,
     pub user_top_artists: Promise<Vector<Artist>>,
+}
+
+/// A tile in the shortcuts grid at the top of Home.
+#[derive(Clone, Debug, Data, Lens, PartialEq)]
+pub struct HomeShortcut {
+    pub name: Arc<str>,
+    pub image: Option<Arc<str>>,
+    pub target: ShortcutTarget,
+}
+
+#[derive(Clone, Debug, Data, PartialEq)]
+pub enum ShortcutTarget {
+    /// Spotify DJ, which starts a DJ session instead of opening a page.
+    Dj,
+    Nav(Nav),
 }
 
 #[derive(Clone, Data, Lens)]

@@ -40,16 +40,20 @@ use crate::{
     cmd,
     data::{
         self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
-        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Image,
-        MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations, RecommendationsRequest,
-        SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track, TrackId, TrackLines,
-        UserProfile,
+        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode,
+        HomeShortcut, Image, MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations,
+        RecommendationsRequest, SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track,
+        TrackId, TrackLines, UserProfile,
     },
     error::Error,
     ui::credits::TrackCredits,
 };
 
-use super::{cache::WebApiCache, local::LocalTrackManager};
+use super::{
+    cache::WebApiCache,
+    local::LocalTrackManager,
+    shortcuts::{parse_home_shortcuts, HomeResponse},
+};
 use sanitize_html::{rules::predefined::DEFAULT, sanitize_str};
 
 pub struct WebApi {
@@ -1532,6 +1536,42 @@ impl WebApi {
 
         // Extract the playlists
         self.load_and_return_home_section(request)
+    }
+
+    /// The shortcuts grid at the top of Home (DJ, Daily Mixes, recently played).
+    pub fn get_home_shortcuts(&self) -> Result<Vector<HomeShortcut>, Error> {
+        let (_, time_zone) = self.get_user_info();
+        let access_token = self.access_token()?;
+
+        let json = json!({
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": "e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a5910991ec898c0"
+                }
+            },
+            "operationName": "home",
+            "variables": {
+                "timeZone": time_zone,
+                "sp_t": access_token,
+                "facet": "",
+                "sectionItemsLimit": 10,
+                "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                "includeHomeChapterVideoCards": false,
+                "includeEpisodeContentRatingsV2": false
+            },
+        });
+
+        let request =
+            &RequestBuilder::new("pathfinder/v2/query".to_string(), Method::Post, Some(json))
+                .set_base_uri("api-partner.spotify.com")
+                .header("User-Agent", Self::user_agent())
+                .partner_auth();
+
+        let response: HomeResponse = self.load(request).inspect_err(|e| {
+            info!("Error loading home shortcuts: {e}");
+        })?;
+        Ok(parse_home_shortcuts(&response))
     }
 
     pub fn get_made_for_you(&self) -> Result<MixedView, Error> {

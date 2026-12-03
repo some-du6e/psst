@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use druid::im::Vector;
-use druid::widget::{Either, Flex, Label, LineBreaking, Scroll};
-use druid::{widget::List, LensExt, Selector, Size, Widget, WidgetExt};
+use druid::widget::{prelude::*, Either, Flex, Label, LineBreaking, Painter, Scroll};
+use druid::{widget::List, LensExt, Point, Selector, WidgetExt, WidgetPod};
 
 use crate::cmd;
-use crate::data::{Artist, Ctx, HomeDetail, MixedView, Show, Shows, Track, WithCtx};
+use crate::data::{
+    Artist, Ctx, HomeDetail, HomeShortcut, MixedView, Promise, ShortcutTarget, Show, Shows, Track,
+    WithCtx,
+};
 use crate::ui::library::{LOAD_SHOWS, SAVE_SHOW, UNSAVE_SHOW};
 use crate::widget::{Empty, RemoteImage};
 use crate::{
@@ -24,7 +27,8 @@ pub const LOAD_MADE_FOR_YOU: Selector = Selector::new("app.home.load-made-for-yo
 
 pub fn home_widget() -> impl Widget<AppState> {
     Flex::column()
-        .with_child(dj_card())
+        .with_child(shortcuts())
+        .with_child(Either::new(show_dj_card, dj_card(), Empty))
         .with_child(made_for_you())
         .with_child(jump_back_in())
         .with_child(user_top_mixes())
@@ -37,6 +41,178 @@ pub fn home_widget() -> impl Widget<AppState> {
         .with_child(user_top_artists_widget())
         .with_child(simple_title_label("Your top tracks"))
         .with_child(user_top_tracks_widget())
+}
+
+/// The DJ card is the fallback for when the shortcuts grid fails to load or
+/// doesn't include DJ.
+fn show_dj_card(data: &AppState, _: &Env) -> bool {
+    match &data.home_detail.shortcuts {
+        Promise::Rejected { .. } => true,
+        Promise::Resolved { val, .. } => !val.iter().any(|s| s.target == ShortcutTarget::Dj),
+        Promise::Empty | Promise::Deferred { .. } => false,
+    }
+}
+
+/// The grid of shortcuts at the top of Home: DJ, Daily Mixes and recently
+/// played items.
+fn shortcuts() -> impl Widget<AppState> {
+    Async::new(
+        spinner_widget,
+        || ShortcutGrid::new(shortcut_widget).padding((theme::grid(1.0), theme::grid(1.0))),
+        || Empty,
+    )
+    .lens(AppState::home_detail.then(HomeDetail::shortcuts))
+    .on_command_async(
+        LOAD_MADE_FOR_YOU,
+        |_| WebApi::global().get_home_shortcuts(),
+        |_, data, q| data.home_detail.shortcuts.defer(q),
+        |_, data, r| data.home_detail.shortcuts.update(r),
+    )
+}
+
+fn shortcut_widget() -> impl Widget<HomeShortcut> {
+    let size = theme::grid(6.0);
+    let cover = RemoteImage::new(utils::placeholder_widget(), |shortcut: &HomeShortcut, _| {
+        shortcut.image.clone()
+    })
+    .fix_size(size, size)
+    .clip(Size::new(size, size).to_rounded_rect(4.0));
+    let name = Label::raw()
+        .with_font(theme::UI_FONT_MEDIUM)
+        .with_line_break_mode(LineBreaking::WordWrap)
+        .lens(HomeShortcut::name);
+    Flex::row()
+        .with_child(cover)
+        .with_default_spacer()
+        .with_flex_child(name.align_left(), 1.0)
+        .padding_right(theme::grid(1.0))
+        .fix_height(size)
+        .background(Painter::new(|ctx, _: &HomeShortcut, env| {
+            let rect = ctx.size().to_rounded_rect(4.0);
+            ctx.fill(rect, &env.get(theme::BACKGROUND_DARK));
+            if ctx.is_hot() {
+                ctx.fill(rect, &env.get(theme::LINK_HOT_COLOR));
+            }
+        }))
+        .link()
+        .rounded(theme::BUTTON_BORDER_RADIUS)
+        .on_left_click(|ctx, _, shortcut, _| match &shortcut.target {
+            ShortcutTarget::Dj => ctx.submit_command(cmd::PLAY_DJ),
+            ShortcutTarget::Nav(nav) => ctx.submit_command(cmd::NAVIGATE.with(nav.clone())),
+        })
+}
+
+/// Lays its items out in rows of 2 to 4 equally wide columns, as many as fit
+/// the available width.
+struct ShortcutGrid<T> {
+    make_child: Box<dyn Fn() -> Box<dyn Widget<T>>>,
+    children: Vec<WidgetPod<T, Box<dyn Widget<T>>>>,
+}
+
+impl<T: Data> ShortcutGrid<T> {
+    const MIN_COLUMN_WIDTH: f64 = 192.0;
+    const MIN_COLUMNS: usize = 2;
+    const MAX_COLUMNS: usize = 4;
+
+    fn new<W: Widget<T> + 'static>(make_child: impl Fn() -> W + 'static) -> Self {
+        Self {
+            make_child: Box::new(move || make_child().boxed()),
+            children: Vec::new(),
+        }
+    }
+
+    fn sync_children(&mut self, len: usize) -> bool {
+        if self.children.len() == len {
+            return false;
+        }
+        self.children.truncate(len);
+        while self.children.len() < len {
+            self.children.push(WidgetPod::new((self.make_child)()));
+        }
+        true
+    }
+}
+
+impl<T: Data> Widget<Vector<T>> for ShortcutGrid<T> {
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut Vector<T>, env: &Env) {
+        for (i, child) in self.children.iter_mut().enumerate() {
+            let Some(item) = data.get(i) else { break };
+            let mut item = item.clone();
+            child.event(ctx, event, &mut item, env);
+            if !data[i].same(&item) {
+                data[i] = item;
+            }
+        }
+    }
+
+    fn lifecycle(
+        &mut self,
+        ctx: &mut LifeCycleCtx,
+        event: &LifeCycle,
+        data: &Vector<T>,
+        env: &Env,
+    ) {
+        if let LifeCycle::WidgetAdded = event {
+            if self.sync_children(data.len()) {
+                ctx.children_changed();
+            }
+        }
+        for (child, item) in self.children.iter_mut().zip(data.iter()) {
+            child.lifecycle(ctx, event, item, env);
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx, _old_data: &Vector<T>, data: &Vector<T>, env: &Env) {
+        for (child, item) in self.children.iter_mut().zip(data.iter()) {
+            child.update(ctx, item, env);
+        }
+        if self.sync_children(data.len()) {
+            ctx.children_changed();
+        }
+    }
+
+    fn layout(
+        &mut self,
+        ctx: &mut LayoutCtx,
+        bc: &BoxConstraints,
+        data: &Vector<T>,
+        env: &Env,
+    ) -> Size {
+        let gap = theme::grid(1.0);
+        let width = if bc.max().width.is_finite() {
+            bc.max().width
+        } else {
+            Self::MIN_COLUMN_WIDTH * Self::MAX_COLUMNS as f64
+        };
+        let columns = (((width + gap) / (Self::MIN_COLUMN_WIDTH + gap)) as usize)
+            .clamp(Self::MIN_COLUMNS, Self::MAX_COLUMNS);
+        let column_width = ((width - gap * (columns - 1) as f64) / columns as f64).max(0.0);
+        let child_bc = BoxConstraints::new(
+            Size::new(column_width, 0.0),
+            Size::new(column_width, f64::INFINITY),
+        );
+
+        let mut y = 0.0;
+        let mut row_height: f64 = 0.0;
+        for (i, (child, item)) in self.children.iter_mut().zip(data.iter()).enumerate() {
+            let column = i % columns;
+            if column == 0 && i > 0 {
+                y += row_height + gap;
+                row_height = 0.0;
+            }
+            let size = child.layout(ctx, &child_bc, item, env);
+            child.set_origin(ctx, Point::new(column as f64 * (column_width + gap), y));
+            row_height = row_height.max(size.height);
+        }
+        y += row_height;
+        bc.constrain(Size::new(width, y))
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx, data: &Vector<T>, env: &Env) {
+        for (child, item) in self.children.iter_mut().zip(data.iter()) {
+            child.paint(ctx, item, env);
+        }
+    }
 }
 
 /// Spotify DJ: a card that starts a fresh DJ session.
