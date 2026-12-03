@@ -46,6 +46,16 @@ impl PlaybackItem {
                 let (source, norm_data) = file.local_audio_source()?;
                 (file, source, norm_data)
             }
+            ItemIdType::Speech => {
+                let file = MediaFile::local(path);
+                let source = file.speech_audio_source()?;
+                // Spoken lines come mastered for playback at full level.
+                return Ok(LoadedPlaybackItem {
+                    file,
+                    source,
+                    norm_factor: 1.0,
+                });
+            }
             _ => {
                 let key = load_audio_key(&path, session, &cache)?;
                 let file = MediaFile::open(path, cdn, cache)?;
@@ -73,7 +83,7 @@ fn load_media_path(
             load_media_path_from_track_or_alternative(item_id, session, cache, config)
         }
         ItemIdType::Podcast => load_media_path_from_episode(item_id, session, cache, config),
-        ItemIdType::LocalFile => load_media_path_from_local(item_id),
+        ItemIdType::LocalFile | ItemIdType::Speech => load_media_path_from_local(item_id),
         ItemIdType::Unknown => unimplemented!(),
     }
 }

@@ -58,6 +58,9 @@ pub enum ItemIdType {
     Track,
     Podcast,
     LocalFile,
+    /// A plain audio file on disk with no Spotify header, such as a spoken
+    /// Spotify DJ line; registered like a local file.
+    Speech,
     Unknown,
 }
 
@@ -120,7 +123,7 @@ impl ItemId {
             ItemIdType::Track => Some(format!("spotify:track:{b64}")),
             ItemIdType::Podcast => Some(format!("spotify:podcast:{b64}")),
             // TODO: support adding local files to playlists
-            ItemIdType::LocalFile => None,
+            ItemIdType::LocalFile | ItemIdType::Speech => None,
             ItemIdType::Unknown => None,
         }
     }
@@ -143,6 +146,10 @@ impl ItemId {
         self.id.to_be_bytes()
     }
 
+    pub fn from_speech(path: PathBuf) -> Self {
+        Self::new(LocalItemRegistry::get_or_insert(path), ItemIdType::Speech)
+    }
+
     pub fn from_local(path: PathBuf) -> Self {
         Self::new(
             LocalItemRegistry::get_or_insert(path),
@@ -153,7 +160,9 @@ impl ItemId {
     pub fn to_local(&self) -> PathBuf {
         match self.id_type {
             // local items should only be constructed with `from_local`
-            ItemIdType::LocalFile => LocalItemRegistry::get(self.id).expect("valid item ID"),
+            ItemIdType::LocalFile | ItemIdType::Speech => {
+                LocalItemRegistry::get(self.id).expect("valid item ID")
+            }
             _ => panic!("expected local file"),
         }
     }

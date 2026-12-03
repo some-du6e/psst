@@ -39,6 +39,11 @@ impl Playable {
         }
     }
 
+    /// A spoken Spotify DJ line rather than a song.
+    pub fn is_speech(&self) -> bool {
+        self.id().id_type == psst_core::item_id::ItemIdType::Speech
+    }
+
     pub fn id(&self) -> ItemId {
         match self {
             Playable::Track(track) => track.id.0,

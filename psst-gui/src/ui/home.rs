@@ -4,9 +4,9 @@ use druid::im::Vector;
 use druid::widget::{Either, Flex, Label, LineBreaking, Scroll};
 use druid::{widget::List, LensExt, Selector, Size, Widget, WidgetExt};
 
+use crate::cmd;
 use crate::data::{Artist, Ctx, HomeDetail, MixedView, Show, Shows, Track, WithCtx};
 use crate::ui::library::{LOAD_SHOWS, SAVE_SHOW, UNSAVE_SHOW};
-use crate::cmd;
 use crate::widget::{Empty, RemoteImage};
 use crate::{
     data::AppState,
@@ -63,19 +63,17 @@ fn dj_card() -> impl Widget<AppState> {
                 .fix_width(size)
                 .align_left(),
         );
-    Flex::column()
-        .with_default_spacer()
-        .with_child(
-            Flex::column()
-                .with_child(cover)
-                .with_default_spacer()
-                .with_child(text)
-                .padding(theme::grid(1.0))
-                .link()
-                .rounded(theme::BUTTON_BORDER_RADIUS)
-                .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_DJ))
-                .align_left(),
-        )
+    Flex::column().with_default_spacer().with_child(
+        Flex::column()
+            .with_child(cover)
+            .with_default_spacer()
+            .with_child(text)
+            .padding(theme::grid(1.0))
+            .link()
+            .rounded(theme::BUTTON_BORDER_RADIUS)
+            .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_DJ))
+            .align_left(),
+    )
 }
 
 fn simple_title_label(title: &str) -> impl Widget<AppState> {

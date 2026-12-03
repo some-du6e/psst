@@ -212,6 +212,7 @@ fn player_widget() -> impl Widget<Playback> {
             }),
         )
         .with_default_spacer()
+        .with_child(dj_pick_widget())
         .with_child(queue_behavior_widget())
         .with_default_spacer()
         .with_child(Maybe::or_empty(durations_widget).lens(Playback::now_playing))
@@ -223,6 +224,26 @@ fn player_widget() -> impl Widget<Playback> {
                 }),
         )
         .padding(theme::grid(2.0))
+}
+
+/// Spotify DJ's "Let DJ pick": while DJ plays, move on to a new set.
+fn dj_pick_widget() -> impl Widget<Playback> {
+    Either::new(
+        |playback: &Playback, _| {
+            playback
+                .now_playing
+                .as_ref()
+                .is_some_and(|np| matches!(np.origin, PlaybackOrigin::Dj))
+        },
+        Label::new("Let DJ pick")
+            .with_text_size(theme::TEXT_SIZE_SMALL)
+            .padding((theme::grid(1.0), theme::grid(0.5)))
+            .link()
+            .rounded(theme::BUTTON_BORDER_RADIUS)
+            .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::DJ_PICK))
+            .padding((0.0, 0.0, theme::grid(1.0), 0.0)),
+        Empty,
+    )
 }
 
 fn player_play_pause_widget() -> impl Widget<Playback> {
@@ -431,9 +452,7 @@ impl Widget<NowPlaying> for SeekBar {
                     ctx.set_active(true);
                 }
             }
-            Event::MouseUp(mouse)
-                if ctx.is_active() && mouse.button == MouseButton::Left =>
-            {
+            Event::MouseUp(mouse) if ctx.is_active() && mouse.button == MouseButton::Left => {
                 if ctx.is_hot() {
                     let fraction = mouse.pos.x / ctx.size().width;
                     ctx.submit_command(cmd::PLAY_SEEK.with(fraction));

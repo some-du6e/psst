@@ -66,6 +66,8 @@ pub const PLAY_QUEUE_BEHAVIOR: Selector<QueueBehavior> = Selector::new("app.play
 pub const PLAY_SEEK: Selector<f64> = Selector::new("app.play-seek");
 /// Start Spotify DJ from a fresh session.
 pub const PLAY_DJ: Selector = Selector::new("app.play-dj");
+/// "Let DJ pick": leave the current DJ set for a new one.
+pub const DJ_PICK: Selector = Selector::new("app.dj-pick");
 /// One DJ segment has arrived: start it (`true`) or queue it after the songs
 /// already loaded (`false`).
 pub const DJ_PAGE_LOADED: Selector<(bool, Result<crate::webapi::DjPage, String>)> =

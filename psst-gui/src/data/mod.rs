@@ -252,7 +252,10 @@ impl AppState {
     }
 
     pub fn start_playback(&mut self, item: Playable, origin: PlaybackOrigin, progress: Duration) {
-        self.config.last_track = item.track().map(|track| track.id);
+        // A spoken DJ line is a cached clip, not something to resume.
+        if !item.is_speech() {
+            self.config.last_track = item.track().map(|track| track.id);
+        }
         self.config.last_episode = match &item {
             Playable::Episode(episode) => Some(episode.as_ref().into()),
             Playable::Track(_) => None,

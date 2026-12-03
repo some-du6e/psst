@@ -180,6 +180,13 @@ impl MediaFile {
         Ok((decoded, normalization))
     }
 
+    /// A headerless audio file, decoded from its first byte.
+    pub fn speech_audio_source(&self) -> Result<AudioDecoder, Error> {
+        let reader = fs::File::open(self.path().item_id.to_local())?;
+        let encoded = OffsetFile::new(reader, 0)?;
+        AudioDecoder::new(encoded, self.codec_format())
+    }
+
     fn header_length(&self) -> u64 {
         match self.path().file_format {
             AudioFormat::OggVorbis => 167,

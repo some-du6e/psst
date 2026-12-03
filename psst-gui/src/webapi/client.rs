@@ -140,11 +140,10 @@ impl WebApi {
     /// the Login5 access token from the core session plus a protobuf client
     /// token — the same credentials the web player and `Cdn` use.
     fn partner_token(&self) -> Result<(String, String), Error> {
-        let session = self
-            .session
-            .lock()
-            .clone()
-            .ok_or_else(|| Error::WebApiError("No active session for api-partner".to_string()))?;
+        let session =
+            self.session.lock().clone().ok_or_else(|| {
+                Error::WebApiError("No active session for api-partner".to_string())
+            })?;
         let access_token = self
             .login5
             .get_access_token(&session)
@@ -218,9 +217,9 @@ impl WebApi {
             if let Some(client_token) = client_token {
                 req = req.header("client-token", client_token);
             }
-            headers.iter().fold(
-                req, |current_req, (k, v)| current_req.header(k, v)
-            )
+            headers
+                .iter()
+                .fold(req, |current_req, (k, v)| current_req.header(k, v))
         }
 
         let token = token.as_deref();
@@ -2231,11 +2230,46 @@ impl RequestBuilder {
 const DJ_FIRST_PAGE: &str =
     "lexicon-session-provider/context-resolve/v2/session?contextUri=spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 
-/// One segment of DJ: its songs, in order, and where the next segment is.
+/// One segment of DJ: its songs and spoken lines, in play order, and where
+/// the next segment is.
 #[derive(Clone, Debug)]
 pub struct DjPage {
     pub tracks: Vector<Arc<Track>>,
     pub next: Option<Arc<str>>,
+}
+
+/// The track shown for a spoken DJ line: an "DJ" row whose audio is the
+/// synthesized clip on disk.
+fn dj_line_track(path: PathBuf, title: &str, duration_hint: u64, image: &str) -> Arc<Track> {
+    Arc::new(Track {
+        id: TrackId(ItemId::from_speech(path)),
+        name: title.into(),
+        album: Some(AlbumLink {
+            id: "".into(),
+            name: "DJ".into(),
+            images: std::iter::once(Image {
+                url: image.into(),
+                width: Some(300),
+                height: Some(300),
+            })
+            .collect(),
+        }),
+        artists: std::iter::once(ArtistLink {
+            id: "".into(),
+            name: "DJ X".into(),
+        })
+        .collect(),
+        duration: Duration::from_millis(duration_hint),
+        disc_number: 0,
+        track_number: 0,
+        explicit: false,
+        is_local: false,
+        local_path: None,
+        is_playable: Some(true),
+        popularity: None,
+        track_pos: 0,
+        lyrics: None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -2255,6 +2289,84 @@ struct DjSessionPage {
 #[derive(Deserialize)]
 struct DjSessionTrack {
     uri: String,
+    #[serde(default)]
+    metadata: HashMap<String, String>,
+}
+
+/// One spoken DJ line, as the session describes it.
+struct DjLine {
+    ssml: String,
+    voice: u64,
+    provider: u64,
+    sample_rate: u64,
+}
+
+impl DjLine {
+    /// The `narration.<slot>.*` line on a DJ song, if it has one.
+    fn read(metadata: &HashMap<String, String>, slot: &str) -> Option<Self> {
+        let get = |key: &str| metadata.get(&format!("narration.{slot}.{key}"));
+        let ssml = get("ssml")?.clone();
+        // Enum numbers from Spotify's `spotify.narration.proto.ResolveRequest`.
+        let voice = get("voice")
+            .and_then(|voice| voice.strip_prefix("VOICE")?.parse().ok())
+            .unwrap_or(1);
+        let provider = match get("tts_provider").map(String::as_str) {
+            Some("CLOUD_TTS") => 1,
+            Some("READSPEAKER") => 2,
+            Some("POLLY") => 3,
+            Some("WELL_SAID") => 4,
+            Some("SONANTIC_DEPRECATED") => 5,
+            Some("OPENAI") => 7,
+            Some("SONANTIC_LARGE") => 8,
+            Some("ELEVEN_LABS") => 9,
+            _ => 6, // SONANTIC_FAST, what DJ uses
+        };
+        let sample_rate = get("sample_rate")
+            .and_then(|rate| rate.parse().ok())
+            .unwrap_or(44100);
+        Some(Self {
+            ssml,
+            voice,
+            provider,
+            sample_rate,
+        })
+    }
+
+    /// `spotify.narration.proto.TtsRequest`, encoded by hand: ssml = 2,
+    /// audio_format = 3 (MP3 = 5), language = 4, tts_voice = 5,
+    /// tts_provider = 6, sample_rate_hz = 7.
+    fn request(&self) -> Vec<u8> {
+        fn varint(out: &mut Vec<u8>, mut value: u64) {
+            while value >= 0x80 {
+                out.push((value as u8) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+        fn text(out: &mut Vec<u8>, field: u64, value: &str) {
+            varint(out, field << 3 | 2);
+            varint(out, value.len() as u64);
+            out.extend_from_slice(value.as_bytes());
+        }
+        fn number(out: &mut Vec<u8>, field: u64, value: u64) {
+            varint(out, field << 3);
+            varint(out, value);
+        }
+        let language = self
+            .ssml
+            .split("xml:lang=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("en-US");
+        let mut out = Vec::new();
+        text(&mut out, 2, &self.ssml);
+        number(&mut out, 3, 5);
+        text(&mut out, 4, language);
+        number(&mut out, 5, self.voice);
+        number(&mut out, 6, self.provider);
+        number(&mut out, 7, self.sample_rate);
+        out
+    }
 }
 
 // The subset of `metadata/4/track` that a queue row needs.
@@ -2330,24 +2442,41 @@ impl WebApi {
             .into_iter()
             .next()
             .ok_or_else(|| Error::WebApiError("DJ sent no songs".to_string()))?;
-        let ids: Vec<String> = page
-            .tracks
-            .iter()
-            .filter_map(|track| track.uri.strip_prefix("spotify:track:").map(str::to_string))
-            .collect();
-        // A segment is a handful of songs, so read their details side by side.
+        // Each song, with its intro line before it and its outro line after.
+        enum Slot<'a> {
+            Song(&'a str, usize),
+            Line(DjLine, &'static str),
+        }
+        let mut slots = Vec::new();
+        for (pos, track) in page.tracks.iter().enumerate() {
+            let Some(id) = track.uri.strip_prefix("spotify:track:") else {
+                continue;
+            };
+            if let Some(line) = DjLine::read(&track.metadata, "intro") {
+                slots.push(Slot::Line(line, "Up next"));
+            }
+            slots.push(Slot::Song(id, pos));
+            if let Some(line) = DjLine::read(&track.metadata, "outro") {
+                slots.push(Slot::Line(line, "DJ"));
+            }
+        }
+        // A segment is a handful of items, so fetch them side by side.
         let tracks = std::thread::scope(|scope| {
-            let handles: Vec<_> = ids
+            let handles: Vec<_> = slots
                 .iter()
-                .enumerate()
-                .map(|(pos, id)| scope.spawn(move || self.get_track_metadata(id, pos)))
+                .map(|slot| {
+                    scope.spawn(move || match slot {
+                        Slot::Song(id, pos) => self.get_track_metadata(id, *pos),
+                        Slot::Line(line, title) => self.get_dj_line(line, title),
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
                 .filter_map(|handle| match handle.join() {
                     Ok(Ok(track)) => Some(track),
                     Ok(Err(err)) => {
-                        log::warn!("skipping a DJ song without details: {err}");
+                        log::warn!("skipping a DJ item: {err}");
                         None
                     }
                     Err(_) => None,
@@ -2358,6 +2487,50 @@ impl WebApi {
             tracks,
             next: page.next_page_url.map(Arc::from),
         })
+    }
+
+    /// Synthesize one DJ line with Spotify's own voice service and keep the
+    /// MP3 in the cache, where the player reads it like a local file.
+    fn get_dj_line(&self, line: &DjLine, title: &str) -> Result<Arc<Track>, Error> {
+        use std::hash::{Hash, Hasher};
+        let body = line.request();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        let dir = data::Config::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("dj-voice");
+        let path = dir.join(format!("{:016x}.mp3", hasher.finish()));
+        if !path.exists() {
+            let (bearer, client_token) = self.partner_token()?;
+            let mut response = self
+                .agent
+                .post("https://spclient.wg.spotify.com/client-tts/v1/fulfill")
+                .header("Authorization", &format!("Bearer {bearer}"))
+                .header("client-token", &client_token)
+                .header("Content-Type", "application/x-protobuf")
+                .header("User-Agent", &Self::user_agent())
+                .send(&body[..])
+                .map_err(|err| Error::WebApiError(err.to_string()))?;
+            if !response.status().is_success() {
+                return Err(Error::WebApiStatus(response.status().as_u16()));
+            }
+            let audio = response
+                .body_mut()
+                .with_config()
+                .limit(16 * 1024 * 1024)
+                .read_to_vec()
+                .map_err(|err| Error::WebApiError(err.to_string()))?;
+            std::fs::create_dir_all(&dir).map_err(|err| Error::WebApiError(err.to_string()))?;
+            std::fs::write(&path, &audio).map_err(|err| Error::WebApiError(err.to_string()))?;
+        }
+        // 320 kbps mono MP3: 40 bytes a millisecond.
+        let length = std::fs::metadata(&path).map(|m| m.len() / 40).unwrap_or(0);
+        Ok(dj_line_track(
+            path,
+            title,
+            length,
+            "https://lexicon-assets.spotifycdn.com/Your-DJ-Cover-Art-300.png",
+        ))
     }
 
     /// A track's details from Spotify's own metadata service, which needs

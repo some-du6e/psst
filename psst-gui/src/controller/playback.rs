@@ -293,7 +293,11 @@ impl PlaybackController {
     }
 
     fn report_now_playing(&mut self, playback: &Playback) {
-        if let Some(now_playing) = playback.now_playing.as_ref() {
+        if let Some(now_playing) = playback
+            .now_playing
+            .as_ref()
+            .filter(|np| !np.item.is_speech())
+        {
             if let Playable::Track(track) = &now_playing.item {
                 if let Some(scrobbler) = &self.scrobbler {
                     let artist = track.artist_name();
@@ -318,7 +322,11 @@ impl PlaybackController {
     }
 
     fn report_scrobble(&mut self, playback: &Playback) {
-        if let Some(now_playing) = playback.now_playing.as_ref() {
+        if let Some(now_playing) = playback
+            .now_playing
+            .as_ref()
+            .filter(|np| !np.item.is_speech())
+        {
             if let Playable::Track(track) = &now_playing.item {
                 if now_playing.progress >= track.duration / 2 && !self.has_scrobbled {
                     if let Some(scrobbler) = &self.scrobbler {
@@ -354,7 +362,9 @@ impl PlaybackController {
         if self.dj_fetching {
             return;
         }
-        let next = if start { None } else { self.dj_next.clone() };
+        // A fresh start opens a new session, except for "Let DJ pick", which
+        // moves on to the session's next set.
+        let next = self.dj_next.clone();
         if !start && next.is_none() {
             return;
         }
@@ -378,10 +388,12 @@ impl PlaybackController {
             })
             .collect();
         self.send(PlayerEvent::Command(PlayerCommand::AppendToQueue { items }));
-        data.playback.queue.extend(tracks.iter().map(|track| QueueEntry {
-            item: Playable::Track(track.clone()),
-            origin: PlaybackOrigin::Dj,
-        }));
+        data.playback
+            .queue
+            .extend(tracks.iter().map(|track| QueueEntry {
+                item: Playable::Track(track.clone()),
+                origin: PlaybackOrigin::Dj,
+            }));
     }
 
     fn play(&mut self, items: &Vector<QueueEntry>, position: usize) {
@@ -604,9 +616,21 @@ where
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_DJ) => {
+                // A new session: forget the old one's next segment.
                 self.dj_next = None;
                 self.dj_fetching = false;
                 self.fetch_dj_page(ctx.widget_id(), true);
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::DJ_PICK) => {
+                // DJ's jump is a local skip: the session's next segment is a
+                // new set, so start it now instead of after this one.
+                if self.dj_next.is_some() {
+                    self.dj_fetching = false;
+                    self.fetch_dj_page(ctx.widget_id(), true);
+                } else {
+                    self.next();
+                }
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::DJ_PAGE_LOADED) => {
