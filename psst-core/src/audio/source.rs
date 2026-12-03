@@ -66,9 +66,10 @@ where
         let input_frames = input.chunks_exact(self.input_channels);
         let output_frames = output.chunks_exact_mut(self.output_channels);
         for (i, o) in input_frames.zip(output_frames) {
+            // A mono source (such as a spoken Spotify DJ line) plays on both
+            // sides; any further output channels are implicitly silent.
             o[0] = i[0];
-            o[1] = i[1];
-            // Assume the rest is is implicitly silence.
+            o[1] = i.get(1).copied().unwrap_or(i[0]);
         }
         output.len()
     }
