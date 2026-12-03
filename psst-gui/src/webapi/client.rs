@@ -464,49 +464,6 @@ impl WebApi {
         }
     }
 
-    /// Very similar to `for_all_pages`, but only returns a certain number of results
-    fn for_some_pages<T: DeserializeOwned + Clone>(
-        &self,
-        request: &RequestBuilder,
-        lim: usize,
-        mut func: impl FnMut(Page<T>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let mut limit = 50;
-        let mut offset = 0;
-        if lim < limit {
-            limit = lim;
-            let req = request
-                .clone()
-                .query("limit".to_string(), limit.to_string())
-                .query("offset".to_string(), offset.to_string());
-
-            let page: Page<T> = self.load(&req)?;
-
-            func(page)?;
-        } else {
-            loop {
-                let req = request
-                    .clone()
-                    .query("limit".to_string(), limit.to_string())
-                    .query("offset".to_string(), offset.to_string());
-
-                let page: Page<T> = self.load(&req)?;
-
-                let page_total = limit / lim;
-                let page_offset = page.offset;
-                let page_limit = page.limit;
-                func(page)?;
-
-                if page_total > offset && offset < self.paginated_limit {
-                    limit = page_limit;
-                    offset = page_offset + page_limit;
-                } else {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
     /// Load a paginated result set by sending `request` with added pagination
     /// parameters and return the aggregated results.  Use with GET requests.
     fn load_all_pages<T: DeserializeOwned + Clone>(
@@ -516,22 +473,6 @@ impl WebApi {
         let mut results = Vector::new();
 
         self.for_all_pages(request, |page| {
-            results.append(page.items);
-            Ok(())
-        })?;
-
-        Ok(results)
-    }
-
-    /// Does a similar thing as `load_all_pages`, but limiting the number of results
-    fn load_some_pages<T: DeserializeOwned + Clone>(
-        &self,
-        request: &RequestBuilder,
-        number: usize,
-    ) -> Result<Vector<T>, Error> {
-        let mut results = Vector::new();
-
-        self.for_some_pages(request, number, |page| {
             results.append(page.items);
             Ok(())
         })?;
@@ -952,35 +893,119 @@ impl WebApi {
     }
 }
 
+// `profileAttributes` response.
+#[derive(Deserialize)]
+struct ProfileResponse {
+    data: ProfileData,
+}
+
+#[derive(Deserialize)]
+struct ProfileData {
+    me: ProfileMe,
+}
+
+#[derive(Deserialize)]
+struct ProfileMe {
+    profile: Profile,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    username: Arc<str>,
+    name: Option<Arc<str>>,
+}
+
+// `userTopContent` response.
+#[derive(Deserialize)]
+struct TopContentResponse {
+    data: TopContentData,
+}
+
+#[derive(Deserialize)]
+struct TopContentData {
+    me: TopContentMe,
+}
+
+#[derive(Deserialize)]
+struct TopContentMe {
+    profile: TopContentProfile,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TopContentProfile {
+    #[serde(default)]
+    top_artists: Option<SearchPage<Wrapped<PartnerEntity>>>,
+    #[serde(default)]
+    top_tracks: Option<SearchPage<Wrapped<PartnerEntity>>>,
+}
+
 /// User endpoints.
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/get-users-profile
+    /// The user's name.  Spotify's own profile query has no email address,
+    /// so that stays empty.
     pub fn get_user_profile(&self) -> Result<UserProfile, Error> {
-        let result = self.load(&RequestBuilder::new("v1/me".to_string(), Method::Get, None))?;
-        Ok(result)
+        let response: ProfileResponse = self.query(pathfinder::PROFILE, json!({}))?;
+        let profile = response.data.me.profile;
+        Ok(UserProfile {
+            display_name: profile
+                .name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| profile.username.clone()),
+            email: "".into(),
+            id: profile.username,
+        })
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-users-top-artists-and-tracks
-    pub fn get_user_top_tracks(&self) -> Result<Vector<Arc<Track>>, Error> {
-        let request = &RequestBuilder::new("v1/me/top/tracks".to_string(), Method::Get, None)
-            .query("market", "from_token");
-        let result: Vector<Arc<Track>> = self.load_some_pages(request, 30)?;
+    /// The user's top tracks or artists of the last four weeks.
+    fn top_content(&self, tracks: bool, limit: usize) -> Result<Vec<PartnerEntity>, Error> {
+        let input = |count: usize| {
+            json!({
+                "offset": 0,
+                "limit": count,
+                "sortBy": "AFFINITY",
+                "timeRange": "SHORT_TERM",
+            })
+        };
+        let variables = json!({
+            "includeTopArtists": !tracks,
+            "topArtistsInput": input(if tracks { 0 } else { limit }),
+            "includeTopTracks": tracks,
+            "topTracksInput": input(if tracks { limit } else { 0 }),
+        });
+        let response: TopContentResponse = self.query(pathfinder::TOP_CONTENT, variables)?;
+        let profile = response.data.me.profile;
+        let page = if tracks {
+            profile.top_tracks
+        } else {
+            profile.top_artists
+        };
+        Ok(page
+            .unwrap_or_default()
+            .items
+            .into_iter()
+            .map(|item| item.data)
+            .collect())
+    }
 
-        Ok(result)
+    pub fn get_user_top_tracks(&self) -> Result<Vector<Arc<Track>>, Error> {
+        let mut tracks = Vector::new();
+        for entity in self.top_content(true, 30)? {
+            if let PartnerEntity::Track(track) = entity {
+                tracks.extend(track.to_track(tracks.len()).map(Arc::new));
+            }
+        }
+        Ok(tracks)
     }
 
     pub fn get_user_top_artist(&self) -> Result<Vector<Artist>, Error> {
-        #[derive(Clone, Data, Deserialize)]
-        #[allow(dead_code)]
-        struct Artists {
-            artists: Artist,
-        }
-        let request = &RequestBuilder::new("v1/me/top/artists", Method::Get, None);
-
         Ok(self
-            .load_some_pages(request, 10)?
+            .top_content(false, 10)?
             .into_iter()
-            .map(|item: Artist| item)
+            .filter_map(|entity| match entity {
+                PartnerEntity::Artist(artist) => Some(artist.to_artist()),
+                _ => None,
+            })
             .collect())
     }
 }

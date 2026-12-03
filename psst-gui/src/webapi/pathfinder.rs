@@ -63,3 +63,11 @@ pub const SEARCH: Query = Query::new(
     "searchDesktop",
     "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03",
 );
+pub const PROFILE: Query = Query::new(
+    "profileAttributes",
+    "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0",
+);
+pub const TOP_CONTENT: Query = Query::new(
+    "userTopContent",
+    "61b7353d3625780022dbc63d459eb64cd609e7e5e2a820f9160d65030efe2e15",
+);
