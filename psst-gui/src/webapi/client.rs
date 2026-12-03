@@ -1166,6 +1166,101 @@ impl PartnerDate {
     }
 }
 
+// An artist in a pathfinder list (library, search, top artists).
+#[derive(Deserialize)]
+struct PartnerArtist {
+    uri: String,
+    profile: ReleaseArtistProfile,
+    visuals: Option<PartnerVisuals>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerVisuals {
+    avatar_image: Option<CoverArt>,
+}
+
+impl PartnerArtist {
+    fn to_artist(&self) -> Artist {
+        Artist {
+            id: uri_id(&self.uri),
+            name: self.profile.name.clone(),
+            images: self
+                .visuals
+                .as_ref()
+                .and_then(|visuals| visuals.avatar_image.as_ref())
+                .map(CoverArt::images)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Any entity a pathfinder list can hold, told apart by `__typename`.
+/// Anything psst doesn't show (pre-releases, genres, unavailable items)
+/// becomes `Other`.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum PartnerEntity {
+    Track(Box<PartnerTrack>),
+    Album(PartnerAlbumEntity),
+    Artist(PartnerArtist),
+    Playlist(PartnerPlaylist),
+    Podcast(PartnerShow),
+    #[serde(other)]
+    Other,
+}
+
+/// `{ "data": ... }`, the wrapper around every pathfinder list item.
+#[derive(Deserialize)]
+struct Wrapped<T> {
+    data: T,
+}
+
+// A page of `searchDesktop` results.  Tracks have one more level of nesting
+// than the other kinds.
+#[derive(Deserialize)]
+struct SearchPage<T> {
+    #[serde(default = "Vec::new")]
+    items: Vec<T>,
+}
+
+impl<T> Default for SearchPage<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    data: SearchData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchData {
+    search_v2: SearchV2,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchV2 {
+    #[serde(default)]
+    tracks_v2: SearchPage<SearchTrackItem>,
+    #[serde(default)]
+    albums_v2: SearchPage<Wrapped<PartnerEntity>>,
+    #[serde(default)]
+    artists: SearchPage<Wrapped<PartnerEntity>>,
+    #[serde(default)]
+    playlists: SearchPage<Wrapped<PartnerEntity>>,
+    #[serde(default)]
+    podcasts: SearchPage<Wrapped<PartnerEntity>>,
+}
+
+#[derive(Deserialize)]
+struct SearchTrackItem {
+    item: Wrapped<PartnerEntity>,
+}
+
 // A show in a pathfinder list or page.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2260,37 +2355,66 @@ impl WebApi {
 
 /// Search endpoints.
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/search/
+    /// Search with Spotify's own `searchDesktop` query, which answers for
+    /// every kind at once.  `limit` applies to each kind.
     pub fn search(
         &self,
         query: &str,
         topics: &[SearchTopic],
         limit: usize,
     ) -> Result<SearchResults, Error> {
-        #[derive(Deserialize)]
-        struct ApiSearchResults {
-            artists: Option<Page<Artist>>,
-            albums: Option<Page<Arc<Album>>>,
-            tracks: Option<Page<Arc<Track>>>,
-            playlists: Option<Page<Playlist>>,
-            shows: Option<Page<Arc<Show>>>,
+        let variables = json!({
+            "searchTerm": query,
+            "offset": 0,
+            "limit": limit,
+            "numberOfTopResults": 5,
+            "includeAudiobooks": false,
+            "includeArtistHasConcertsField": false,
+            "includePreReleases": false,
+            "includeAlbumPreReleases": false,
+            "includeAuthors": false,
+            "includeEpisodeContentRatingsV2": false,
+            "isPrefix": null,
+            "sectionFilters": ["GENERIC"],
+        });
+        let response: SearchResponse = self.query(pathfinder::SEARCH, variables)?;
+        let result = response.data.search_v2;
+
+        let wants = |topic| topics.contains(&topic);
+        let mut artists = Vector::new();
+        let mut albums = Vector::new();
+        let mut tracks = Vector::new();
+        let mut playlists = Vector::new();
+        let mut shows = Vector::new();
+        let entities = result
+            .tracks_v2
+            .items
+            .into_iter()
+            .map(|item| item.item)
+            .chain(result.albums_v2.items)
+            .chain(result.artists.items)
+            .chain(result.playlists.items)
+            .chain(result.podcasts.items);
+        for entity in entities {
+            match entity.data {
+                PartnerEntity::Track(track) if wants(SearchTopic::Track) => {
+                    tracks.extend(track.to_track(tracks.len()).map(Arc::new));
+                }
+                PartnerEntity::Album(album) if wants(SearchTopic::Album) => {
+                    albums.push_back(Arc::new(album.to_album()));
+                }
+                PartnerEntity::Artist(artist) if wants(SearchTopic::Artist) => {
+                    artists.push_back(artist.to_artist());
+                }
+                PartnerEntity::Playlist(playlist) if wants(SearchTopic::Playlist) => {
+                    playlists.push_back(playlist.to_playlist());
+                }
+                PartnerEntity::Podcast(show) if wants(SearchTopic::Show) => {
+                    shows.push_back(Arc::new(show.to_show()));
+                }
+                _ => {}
+            }
         }
-
-        let encoded_query = urlencoding::encode(query);
-        let type_query_param = topics.iter().map(SearchTopic::as_str).join(",");
-        let request = &RequestBuilder::new("v1/search", Method::Get, None)
-            .query("q", encoded_query)
-            .query("type", &type_query_param)
-            .query("limit", limit.to_string())
-            .query("market", "from_token");
-
-        let result: ApiSearchResults = self.load(request)?;
-
-        let artists = result.artists.map_or_else(Vector::new, |page| page.items);
-        let albums = result.albums.map_or_else(Vector::new, |page| page.items);
-        let tracks = result.tracks.map_or_else(Vector::new, |page| page.items);
-        let playlists = result.playlists.map_or_else(Vector::new, |page| page.items);
-        let shows = result.shows.map_or_else(Vector::new, |page| page.items);
         let topic = (topics.len() == 1).then_some(topics[0]);
 
         Ok(SearchResults {

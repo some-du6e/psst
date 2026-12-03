@@ -59,3 +59,7 @@ pub const SAVED_TRACKS: Query = Query::new(
 );
 pub const ADD_TO_LIBRARY: Query = Query::new("addToLibrary", LIBRARY_MUTATIONS);
 pub const REMOVE_FROM_LIBRARY: Query = Query::new("removeFromLibrary", LIBRARY_MUTATIONS);
+pub const SEARCH: Query = Query::new(
+    "searchDesktop",
+    "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03",
+);

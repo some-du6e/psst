@@ -21,16 +21,6 @@ pub enum SearchTopic {
 }
 
 impl SearchTopic {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SearchTopic::Artist => "artist",
-            SearchTopic::Album => "album",
-            SearchTopic::Track => "track",
-            SearchTopic::Playlist => "playlist",
-            SearchTopic::Show => "show",
-        }
-    }
-
     pub fn display_name(&self) -> &'static str {
         match self {
             SearchTopic::Artist => "Artists",
