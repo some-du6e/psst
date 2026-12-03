@@ -101,6 +101,23 @@ fn main() {
     ] {
         get(&format!("{sp}/{path}"), "application/json");
     }
+    // Track metadata without the Web API: hex gid of spotify:track:64rqvMhAPLLEag310IG3z9.
+    let gid = psst_core::item_id::ItemId::from_base62(
+        "64rqvMhAPLLEag310IG3z9",
+        psst_core::item_id::ItemIdType::Track,
+    )
+    .unwrap()
+    .to_base16();
+    get(
+        &format!("{sp}/metadata/4/track/{gid}?market=from_token"),
+        "application/json",
+    );
+    // Full DJ session, untruncated, for the narration and paging fields.
+    let full = get(
+        &format!("{sp}/lexicon-session-provider/context-resolve/v2/session?contextUri={DJ}"),
+        "application/json",
+    );
+    let _ = std::fs::write(std::env::temp_dir().join("dj-session.json"), &full);
     if let Ok(extra) = env::var("DJ_URL") {
         get(
             &extra.replace("hm://", &format!("{sp}/")),
@@ -111,7 +128,7 @@ fn main() {
 
 fn dump(body: &[u8]) {
     match std::str::from_utf8(body) {
-        Ok(text) => println!("{}", &text[..text.len().min(6000)]),
+        Ok(text) => println!("{}", &text[..text.len().min(4000)]),
         Err(_) => {
             // Protobuf: show printable runs so URLs and attribute names surface.
             let mut run = String::new();
