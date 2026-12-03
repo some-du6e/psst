@@ -1191,10 +1191,10 @@ impl PartnerArtist {
 #[serde(tag = "__typename")]
 enum PartnerEntity {
     Track(Box<PartnerTrack>),
-    Album(PartnerAlbumEntity),
-    Artist(PartnerArtist),
-    Playlist(PartnerPlaylist),
-    Podcast(PartnerShow),
+    Album(Box<PartnerAlbumEntity>),
+    Artist(Box<PartnerArtist>),
+    Playlist(Box<PartnerPlaylist>),
+    Podcast(Box<PartnerShow>),
     #[serde(other)]
     Other,
 }
@@ -1901,7 +1901,9 @@ impl WebApi {
             "includeEpisodeContentRatingsV2": false,
         });
         let page = self.fetch_show(pathfinder::SHOW, variables)?;
-        Ok(Cached::fresh(Arc::new(page.show.to_show())))
+        let mut show = page.show.to_show();
+        show.total_episodes = page.episodes_v2.map(|episodes| episodes.total_count);
+        Ok(Cached::fresh(Arc::new(show)))
     }
 
     pub fn get_show_episodes(&self, link: &ShowLink) -> Result<Vector<Arc<Episode>>, Error> {
@@ -2407,9 +2409,9 @@ struct LibraryItemWrapper {
 #[derive(Deserialize)]
 #[serde(tag = "__typename")]
 enum LibraryEntity {
-    Playlist(PartnerPlaylist),
-    Album(PartnerAlbumEntity),
-    Podcast(PartnerShow),
+    Playlist(Box<PartnerPlaylist>),
+    Album(Box<PartnerAlbumEntity>),
+    Podcast(Box<PartnerShow>),
     #[serde(other)]
     Other,
 }
