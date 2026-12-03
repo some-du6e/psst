@@ -237,13 +237,6 @@ impl WebApi {
             Method::Post => configure_request(self.agent.post(&url), token, ct, headers)
                 .send_json(request.get_body())
                 .map_err(|err| Error::WebApiError(err.to_string())),
-            Method::Put => configure_request(self.agent.put(&url), token, ct, headers)
-                .send_json(request.get_body())
-                .map_err(|err| Error::WebApiError(err.to_string())),
-            Method::Delete => configure_request(self.agent.delete(&url), token, ct, headers)
-                .force_send_body()
-                .send_json(request.get_body())
-                .map_err(|err| Error::WebApiError(err.to_string())),
         }
     }
 
@@ -402,7 +395,7 @@ impl WebApi {
     }
 
     /// Send a request with an empty JSON object, throw away the response body.
-    /// Use for POST/PUT/DELETE requests.
+    /// Use for POST requests.
     fn send_empty_json(&self, request: &RequestBuilder) -> Result<(), Error> {
         Self::with_retry(|| self.request(request)).map(|_| ())
     }
@@ -2540,18 +2533,66 @@ impl WebApi {
             .collect())
     }
 
+    /// Send one change to Spotify's playlist service: `path` is a playlist
+    /// (`playlist/{id}`) or the user's playlist list (`user/{name}/rootlist`).
+    fn change_playlist(&self, path: &str, op: serde_json::Value) -> Result<(), Error> {
+        let body = json!({
+            "deltas": [{
+                "ops": [op],
+                "info": { "source": { "client": "WEBPLAYER" } },
+            }],
+            "wantResultingRevisions": false,
+            "wantSyncResult": false,
+            "nonces": [],
+        });
+        let request = &RequestBuilder::new(
+            format!("playlist/v2/{path}/changes"),
+            Method::Post,
+            Some(body),
+        )
+        .set_base_uri("spclient.wg.spotify.com")
+        .header("User-Agent", Self::user_agent())
+        .partner_auth();
+        self.send_empty_json(request)
+    }
+
+    /// An item to add to a playlist or the playlist list.
+    fn playlist_item(uri: &str) -> serde_json::Value {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        json!({
+            "uri": uri,
+            "attributes": {
+                "timestamp": timestamp.to_string(),
+                "formatAttributes": [],
+                "availableSignals": [],
+            },
+        })
+    }
+
+    /// The user's playlist list lives under their username.
+    fn rootlist_path(&self) -> Result<String, Error> {
+        let username = self.get_user_profile()?.id;
+        Ok(format!("user/{}/rootlist", urlencoding::encode(&username)))
+    }
+
     pub fn follow_playlist(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:playlist:{id}")]})));
-        self.send_empty_json(request)?;
-        Ok(())
+        let item = Self::playlist_item(&format!("spotify:playlist:{id}"));
+        self.change_playlist(
+            &self.rootlist_path()?,
+            json!({ "kind": "ADD", "add": { "addFirst": true, "items": [item] } }),
+        )
     }
 
     pub fn unfollow_playlist(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:playlist:{id}")]})));
-        self.send_empty_json(request)?;
-        Ok(())
+        self.change_playlist(
+            &self.rootlist_path()?,
+            json!({
+                "kind": "REM",
+                "rem": { "itemsAsKey": true, "items": [{ "uri": format!("spotify:playlist:{id}") }] },
+            }),
+        )
     }
 
     pub fn get_playlist(&self, id: &str) -> Result<Playlist, Error> {
@@ -2562,36 +2603,44 @@ impl WebApi {
         self.fetch_playlist_tracks(id)
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/change-playlist-details
     pub fn change_playlist_details(&self, id: &str, name: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Put, None)
-            .set_body(Some(json!({ "name": name })));
-        self.send_empty_json(request)?;
-        Ok(())
+        self.change_playlist(
+            &format!("playlist/{id}"),
+            json!({
+                "kind": "UPDATE_LIST_ATTRIBUTES",
+                "updateListAttributes": {
+                    "newAttributes": {
+                        "values": { "name": name, "formatAttributes": [], "pictureSize": [] },
+                        "noValue": [],
+                    },
+                },
+            }),
+        )
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/add-items-to-playlist
     pub fn add_track_to_playlist(&self, playlist_id: &str, track_uri: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new(
-            format!("v1/playlists/{playlist_id}/items"),
-            Method::Post,
-            Some(json!({"uris": [track_uri]})),
-        );
-        self.send_empty_json(request)
+        self.change_playlist(
+            &format!("playlist/{playlist_id}"),
+            json!({
+                "kind": "ADD",
+                "add": { "addLast": true, "items": [Self::playlist_item(track_uri)] },
+            }),
+        )
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/remove-playlist-items
+    /// Remove every occurrence of `track_uri` from the playlist.
     pub fn remove_track_from_playlist(
         &self,
         playlist_id: &str,
         track_uri: &str,
     ) -> Result<(), Error> {
-        let request = &RequestBuilder::new(
-            format!("v1/playlists/{playlist_id}/items"),
-            Method::Delete,
-            Some(json!({ "items": [{ "uri": track_uri }] })),
-        );
-        self.send_empty_json(request)
+        self.change_playlist(
+            &format!("playlist/{playlist_id}"),
+            json!({
+                "kind": "REM",
+                "rem": { "itemsAsKey": true, "items": [{ "uri": track_uri }] },
+            }),
+        )
     }
 }
 
@@ -2832,8 +2881,6 @@ impl From<image::ImageError> for Error {
 #[derive(Debug, Clone)]
 enum Method {
     Post,
-    Put,
-    Delete,
     Get,
 }
 
@@ -2893,10 +2940,6 @@ impl RequestBuilder {
     }
     fn get_body(&self) -> Option<&serde_json::Value> {
         self.body.as_ref()
-    }
-    fn set_body(mut self, body: Option<serde_json::Value>) -> Self {
-        self.body = body;
-        self
     }
     fn get_method(&self) -> &Method {
         &self.method
