@@ -124,7 +124,7 @@ pub fn show_widget(horizontal: bool) -> impl Widget<WithCtx<Arc<Show>>> {
     let show_image = rounded_cover_widget(image_size);
 
     let show_name = Label::raw()
-        .with_font(theme::UI_FONT_MEDIUM)
+        .with_font(utils::card_title_font(horizontal))
         .with_line_break_mode(LineBreaking::Clip)
         .lens(Show::name.in_arc())
         .align_left();

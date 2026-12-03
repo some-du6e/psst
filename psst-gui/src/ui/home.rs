@@ -226,7 +226,7 @@ fn dj_card() -> impl Widget<AppState> {
     let text = Flex::column()
         .with_child(
             Label::new("DJ")
-                .with_font(theme::UI_FONT_MEDIUM)
+                .with_font(theme::CARD_TITLE_FONT)
                 .fix_width(size)
                 .align_left(),
         )
@@ -255,7 +255,7 @@ fn dj_card() -> impl Widget<AppState> {
 fn simple_title_label(title: &str) -> impl Widget<AppState> {
     Flex::column().with_default_spacer().with_child(
         Label::new(title)
-            .with_text_size(theme::grid(2.5))
+            .with_font(theme::TITLE_FONT)
             .align_left()
             .padding((theme::grid(1.5), 0.0)),
     )
@@ -303,7 +303,7 @@ fn uniquely_yours_results_widget() -> impl Widget<WithCtx<MixedView>> {
             .with_default_spacer()
             .with_child(
                 Label::new("Uniquely yours")
-                    .with_text_size(theme::grid(2.5))
+                    .with_font(theme::TITLE_FONT)
                     .align_left()
                     .padding((theme::grid(1.5), theme::grid(1.5))),
             )
@@ -502,7 +502,7 @@ fn title_label() -> impl Widget<WithCtx<MixedView>> {
             .with_default_spacer()
             .with_child(
                 Label::raw()
-                    .with_text_size(theme::grid(2.5))
+                    .with_font(theme::TITLE_FONT)
                     .align_left()
                     .padding((theme::grid(1.5), theme::grid(0.5))),
             )

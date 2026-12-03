@@ -256,7 +256,7 @@ fn player_play_pause_widget() -> impl Widget<Playback> {
                 .padding(theme::grid(1.0))
                 .link()
                 .circle()
-                .border(theme::GREY_600, 1.0)
+                .border(theme::PLAY_BUTTON_BORDER, 1.0)
                 .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_STOP))
                 .boxed(),
             PlaybackState::Playing => icons::PAUSE
@@ -264,7 +264,7 @@ fn player_play_pause_widget() -> impl Widget<Playback> {
                 .padding(theme::grid(1.0))
                 .link()
                 .circle()
-                .border(theme::GREY_500, 1.0)
+                .border(theme::PLAY_BUTTON_BORDER, 1.0)
                 .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_PAUSE))
                 .boxed(),
             PlaybackState::Paused => icons::PLAY
@@ -272,12 +272,17 @@ fn player_play_pause_widget() -> impl Widget<Playback> {
                 .padding(theme::grid(1.0))
                 .link()
                 .circle()
-                .border(theme::GREY_500, 1.0)
+                .border(theme::PLAY_BUTTON_BORDER, 1.0)
                 .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_RESUME))
                 .boxed(),
             PlaybackState::Stopped => Empty.boxed(),
         },
     )
+    .env_scope(|env, _| {
+        env.set(theme::LINK_COLD_COLOR, env.get(theme::PLAY_BUTTON_BG));
+        env.set(theme::LINK_HOT_COLOR, env.get(theme::PLAY_BUTTON_BG_HOT));
+        env.set(theme::ICON_COLOR, env.get(theme::PLAY_BUTTON_FG));
+    })
 }
 
 fn queue_behavior_widget() -> impl Widget<Playback> {
@@ -583,9 +588,12 @@ fn paint_audio_analysis(ctx: &mut PaintCtx, data: &NowPlaying, path: &BezPath, e
     let elapsed = Size::new(elapsed_width, bounds.height).to_rect();
 
     let (elapsed_color, remaining_color) = if ctx.is_hot() {
-        (env.get(theme::GREY_200), env.get(theme::GREY_500))
+        (
+            env.get(theme::SEEK_ELAPSED_HOT),
+            env.get(theme::SEEK_REMAINING_HOT),
+        )
     } else {
-        (env.get(theme::GREY_300), env.get(theme::GREY_600))
+        (env.get(theme::SEEK_ELAPSED), env.get(theme::SEEK_REMAINING))
     };
 
     ctx.with_save(|ctx| {
@@ -600,9 +608,12 @@ fn paint_progress_bar(ctx: &mut PaintCtx, data: &NowPlaying, env: &Env) {
     let total_time = data.item.duration().as_secs_f64();
 
     let (elapsed_color, remaining_color) = if ctx.is_hot() {
-        (env.get(theme::GREY_200), env.get(theme::GREY_500))
+        (
+            env.get(theme::SEEK_ELAPSED_HOT),
+            env.get(theme::SEEK_REMAINING_HOT),
+        )
     } else {
-        (env.get(theme::GREY_300), env.get(theme::GREY_600))
+        (env.get(theme::SEEK_ELAPSED), env.get(theme::SEEK_REMAINING))
     };
     let bounds = ctx.size();
 

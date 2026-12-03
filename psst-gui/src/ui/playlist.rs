@@ -322,7 +322,7 @@ pub fn playlist_widget(horizontal: bool) -> impl Widget<WithCtx<Playlist>> {
     let playlist_image = rounded_cover_widget(playlist_image_size).lens(Ctx::data());
 
     let playlist_name = Label::raw()
-        .with_font(theme::UI_FONT_MEDIUM)
+        .with_font(utils::card_title_font(horizontal))
         .with_line_break_mode(LineBreaking::Clip)
         .lens(Ctx::data().then(Playlist::name));
 

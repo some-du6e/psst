@@ -241,7 +241,10 @@ fn root_widget() -> impl Widget<AppState> {
     let sidebar = Flex::column()
         .with_flex_child(playlists, 1.0)
         .with_child(controls)
-        .background(theme::BACKGROUND_DARK);
+        .background(theme::SIDEBAR_BG)
+        .rounded(theme::PANEL_RADIUS)
+        .padding(theme::SIDEBAR_INSETS)
+        .env_scope(restore_border_dark);
 
     let topbar = Flex::row()
         .must_fill_main_axis(true)
@@ -250,19 +253,35 @@ fn root_widget() -> impl Widget<AppState> {
         .with_child(topbar_sort_widget())
         .background(Border::Bottom.with_color(theme::BACKGROUND_DARK));
 
-    let main = Flex::column()
+    let view = Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .with_child(topbar)
         .with_flex_child(Overlay::bottom(route_widget(), alert_widget()), 1.0)
+        .background(theme::MAIN_BG)
+        .rounded(theme::PANEL_RADIUS);
+
+    let main = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_flex_child(view, 1.0)
+        .with_spacer(theme::PANEL_GAP)
         .with_child(playback::panel_widget())
-        .background(theme::BACKGROUND_LIGHT);
+        .background(theme::PLAYBACK_BG)
+        .padding(theme::MAIN_INSETS)
+        .env_scope(restore_border_dark);
 
     let split = Split::columns(sidebar, main)
         .split_point(0.2)
         .bar_size(1.0)
         .min_size(150.0, 300.0)
         .min_bar_area(1.0)
-        .solid_bar(true);
+        .solid_bar(true)
+        // `Split` paints its bar with BORDER_DARK.
+        .env_scope(|env, _| {
+            env.set(theme::SAVED_BORDER_DARK, env.get(theme::BORDER_DARK));
+            env.set(theme::BORDER_DARK, env.get(theme::SPLIT_BAR_COLOR));
+        })
+        .padding(theme::ROOT_INSETS)
+        .background(theme::WINDOW_BACKGROUND_COLOR);
 
     ThemeScope::new(split)
         .controller(SessionController)
@@ -290,6 +309,10 @@ fn root_widget() -> impl Widget<AppState> {
     // .debug_invalidation()
     // .debug_widget_id()
     // .debug_paint_layout()
+}
+
+fn restore_border_dark<T>(env: &mut Env, _: &T) {
+    env.set(theme::BORDER_DARK, env.get(theme::SAVED_BORDER_DARK));
 }
 
 fn alert_widget() -> impl Widget<AppState> {

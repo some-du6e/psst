@@ -112,7 +112,7 @@ pub fn album_widget(horizontal: bool) -> impl Widget<WithCtx<Arc<Album>>> {
     let album_name = album_name_layout
         .with_child(
             Label::raw()
-                .with_font(theme::UI_FONT_MEDIUM)
+                .with_font(utils::card_title_font(horizontal))
                 .with_line_break_mode(LineBreaking::Clip)
                 .lens(Album::name.in_arc()),
         )

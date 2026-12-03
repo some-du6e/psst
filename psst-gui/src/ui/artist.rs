@@ -89,7 +89,7 @@ pub fn artist_widget(horizontal: bool) -> impl Widget<Artist> {
             .with_default_spacer()
             .with_child(
                 Label::raw()
-                    .with_font(theme::UI_FONT_MEDIUM)
+                    .with_font(theme::CARD_TITLE_FONT)
                     .align_horizontal(UnitPoint::CENTER)
                     .align_vertical(UnitPoint::TOP)
                     .fix_size(theme::grid(16.0), theme::grid(8.0))

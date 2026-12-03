@@ -3,7 +3,7 @@ use std::{f64::consts::PI, time::Duration};
 use druid::{
     kurbo::Circle,
     widget::{prelude::*, CrossAxisAlignment, Flex, Label, SizedBox},
-    Data, Point, Vec2, Widget, WidgetExt, WidgetPod,
+    Data, FontDescriptor, Key, Point, Vec2, Widget, WidgetExt, WidgetPod,
 };
 use time_humanize::HumanTime;
 
@@ -91,6 +91,16 @@ pub fn stat_row<T: Data>(
 
 pub fn placeholder_widget<T: Data>() -> impl Widget<T> {
     SizedBox::empty().background(theme::BACKGROUND_DARK)
+}
+
+/// Font for the title of an album/playlist/show card: large and bold in the
+/// horizontal (cover on top) layout, like Spotify's cards.
+pub fn card_title_font(horizontal: bool) -> Key<FontDescriptor> {
+    if horizontal {
+        theme::CARD_TITLE_FONT
+    } else {
+        theme::UI_FONT_MEDIUM
+    }
 }
 
 pub fn spinner_widget<T: Data>() -> impl Widget<T> {
