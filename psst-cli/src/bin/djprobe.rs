@@ -118,6 +118,84 @@ fn main() {
         "application/json",
     );
     let _ = std::fs::write(std::env::temp_dir().join("dj-session.json"), &full);
+    // DJ voice: spotify.narration.proto.TtsRequest, hand-encoded.
+    fn field_str(out: &mut Vec<u8>, n: u8, v: &str) {
+        out.push(n << 3 | 2);
+        let mut len = v.len();
+        loop {
+            let b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        out.extend_from_slice(v.as_bytes());
+    }
+    fn field_int(out: &mut Vec<u8>, n: u8, mut v: u64) {
+        out.push(n << 3);
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    let mut tts = Vec::new();
+    field_str(
+        &mut tts,
+        2,
+        "<speak xml:lang=\"en-US\">Hey, it's your DJ, testing one two.</speak>",
+    );
+    field_int(&mut tts, 3, 4); // VORBIS
+    field_str(&mut tts, 4, "en-US");
+    field_int(&mut tts, 5, 1); // VOICE1
+    field_int(&mut tts, 6, 6); // SONANTIC_FAST
+    field_int(&mut tts, 7, 44100);
+    for (path, ctype) in [
+        ("client-tts/v1/fulfill", "application/x-protobuf"),
+        ("client-tts/v1/fulfill", "application/protobuf"),
+    ] {
+        let mut r = agent
+            .post(&format!("{sp}/{path}"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("client-token", &client_token)
+            .header("App-Platform", "Win32_x86_64")
+            .header("Content-Type", ctype)
+            .header("Accept", "application/x-protobuf")
+            .send(&tts[..])
+            .expect("request");
+        let mut body = Vec::new();
+        let _ = r.body_mut().as_reader().read_to_end(&mut body);
+        println!(
+            "=== POST {path} [{ctype}] -> {} ({} bytes)",
+            r.status(),
+            body.len()
+        );
+        dump(&body);
+        // The response is TtsResponse { url = 1 }: fetch the audio it names.
+        if let Some(start) = body.iter().position(|b| *b == b'h') {
+            let url = String::from_utf8_lossy(&body[start..]).to_string();
+            if url.starts_with("http") {
+                let mut a = agent.get(&url).call().expect("audio");
+                let mut audio = Vec::new();
+                let _ = a.body_mut().as_reader().read_to_end(&mut audio);
+                println!(
+                    "=== audio -> {} {:?} ({} bytes) head {:02x?}",
+                    a.status(),
+                    a.headers().get("content-type"),
+                    audio.len(),
+                    &audio[..audio.len().min(16)]
+                );
+                let _ = std::fs::write(std::env::temp_dir().join("dj-voice.bin"), &audio);
+                break;
+            }
+        }
+    }
     if let Ok(extra) = env::var("DJ_URL") {
         get(
             &extra.replace("hm://", &format!("{sp}/")),
