@@ -3344,3 +3344,185 @@ impl WebApi {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic responses, shaped like Spotify's but with made-up content.
+
+    #[test]
+    fn parses_library_items() {
+        let body = json!({"data": {"me": {"libraryV3": {
+            "__typename": "LibraryPage",
+            "totalCount": 3,
+            "items": [
+                {"item": {"__typename": "LibraryPseudoPlaylistResponseWrapper",
+                    "data": {"__typename": "PseudoPlaylist", "name": "Liked Songs",
+                        "uri": "spotify:collection:tracks", "count": 3}}},
+                {"item": {"__typename": "PlaylistResponseWrapper", "data": {
+                    "__typename": "Playlist", "uri": "spotify:playlist:abc", "name": "Mix",
+                    "description": "", "images": {"items": [{"sources": [
+                        {"url": "https://example.com/s", "width": 64, "height": 64},
+                        {"url": "https://example.com/l", "width": 640, "height": 640}]}]},
+                    "ownerV2": {"data": {"__typename": "User", "name": "Someone",
+                        "username": "someone"}}}}},
+                {"item": {"__typename": "AlbumResponseWrapper", "data": {
+                    "__typename": "Album", "uri": "spotify:album:xyz", "name": "Record",
+                    "type": "SINGLE", "artists": {"items": [{"uri": "spotify:artist:a1",
+                        "profile": {"name": "Band"}}]},
+                    "coverArt": {"sources": []},
+                    "date": {"isoString": "2024-11-07T00:00:00Z", "precision": "DAY"}}}}
+            ]
+        }}}});
+        let response: LibraryResponse = serde_json::from_value(body).unwrap();
+        let items = response.data.me.library_v3.items;
+        assert!(matches!(items[0].item.data, LibraryEntity::Other));
+        let LibraryEntity::Playlist(playlist) = &items[1].item.data else {
+            panic!("expected a playlist");
+        };
+        let playlist = playlist.to_playlist();
+        assert_eq!(&*playlist.id, "abc");
+        assert_eq!(&*playlist.owner.id, "someone");
+        assert_eq!(playlist.track_count, None);
+        assert_eq!(&*playlist.images.unwrap()[0].url, "https://example.com/l");
+        let LibraryEntity::Album(album) = &items[2].item.data else {
+            panic!("expected an album");
+        };
+        let album = album.to_album();
+        assert_eq!(album.album_type, AlbumType::Single);
+        assert_eq!(album.release(), "November 07, 2024");
+        assert_eq!(&*album.artists[0].id, "a1");
+    }
+
+    #[test]
+    fn parses_saved_tracks() {
+        let body = json!({"data": {"me": {"library": {"tracks": {
+            "totalCount": 1,
+            "items": [{"track": {"_uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "data": {
+                "__typename": "Track", "name": "Song",
+                "duration": {"totalMilliseconds": 1000},
+                "albumOfTrack": {"uri": "spotify:album:xyz", "name": "Record",
+                    "coverArt": {"sources": []}},
+                "artists": {"items": [{"uri": "spotify:artist:a1", "profile": {"name": "Band"}}]},
+                "contentRating": {"label": "EXPLICIT"},
+                "discNumber": 1, "trackNumber": 2, "playability": {"playable": true}}}}]
+        }}}}});
+        let response: SavedTracksResponse = serde_json::from_value(body).unwrap();
+        let item = response
+            .data
+            .me
+            .library
+            .tracks
+            .items
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut track = item.track.data.unwrap();
+        track.uri = item.track.uri;
+        let track = track.to_track(0).unwrap();
+        assert_eq!(track.id.0.to_base62(), "4uLU6hMCjMI75M1A2tKUQC");
+        assert_eq!(track.duration, Duration::from_millis(1000));
+        assert!(track.explicit);
+        assert_eq!(track.track_number, 2);
+    }
+
+    #[test]
+    fn parses_search_results() {
+        let body = json!({"data": {"searchV2": {
+            "tracksV2": {"items": [{"item": {"__typename": "TrackResponseWrapper", "data": {
+                "__typename": "Track", "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                "name": "Song", "duration": {"totalMilliseconds": 1000},
+                "albumOfTrack": {"uri": "spotify:album:xyz", "name": "Record",
+                    "coverArt": {"sources": []}},
+                "artists": {"items": []}}}}]},
+            "albumsV2": {"items": [{"__typename": "AlbumResponseWrapper", "data": {
+                "__typename": "PreRelease", "uri": "spotify:prerelease:p"}}]},
+            "artists": {"items": [{"data": {"__typename": "Artist",
+                "uri": "spotify:artist:a1", "profile": {"name": "Band"},
+                "visuals": {"avatarImage": null}}}]},
+            "playlists": {"items": []},
+            "podcasts": {"items": [{"data": {"__typename": "Podcast",
+                "uri": "spotify:show:s1", "name": "Talk", "coverArt": {"sources": []},
+                "publisher": {"name": "Host"}}}]},
+            "genres": {"items": []}
+        }}});
+        let response: SearchResponse = serde_json::from_value(body).unwrap();
+        let result = response.data.search_v2;
+        assert_eq!(result.tracks_v2.items.len(), 1);
+        assert!(matches!(
+            result.albums_v2.items[0].data,
+            PartnerEntity::Other
+        ));
+        let PartnerEntity::Artist(artist) = &result.artists.items[0].data else {
+            panic!("expected an artist");
+        };
+        assert_eq!(&*artist.to_artist().name, "Band");
+        let PartnerEntity::Podcast(show) = &result.podcasts.items[0].data else {
+            panic!("expected a show");
+        };
+        assert_eq!(&*show.to_show().publisher, "Host");
+    }
+
+    #[test]
+    fn parses_episodes() {
+        let body = json!({"data": {"podcastUnionV2": {
+            "__typename": "Podcast", "uri": "spotify:show:s1", "name": "Talk",
+            "episodesV2": {"totalCount": 1, "items": [{"entity": {"data": {
+                "__typename": "Episode", "uri": "spotify:episode:4uLU6hMCjMI75M1A2tKUQC",
+                "name": "Ep 1", "description": "About things",
+                "duration": {"totalMilliseconds": 5000},
+                "coverArt": {"sources": []},
+                "releaseDate": {"isoString": "2026-12-02T18:00:00Z", "precision": "MINUTE"},
+                "playedState": {"playPositionMilliseconds": 2000, "state": "IN_PROGRESS"}}}}]}
+        }}});
+        let response: ShowResponse = serde_json::from_value(body).unwrap();
+        let ShowUnion::Podcast(page) = response.data.podcast_union_v2 else {
+            panic!("expected a show");
+        };
+        let link = page.show.to_show().link();
+        let episodes = page.episodes_v2.unwrap();
+        let PartnerEpisodeEntity::Episode(episode) = &episodes.items[0].entity.data else {
+            panic!("expected an episode");
+        };
+        let episode = episode.to_episode(&link).unwrap();
+        assert_eq!(episode.release_date_precision, Some(DatePrecision::Day));
+        let resume = episode.resume_point.unwrap();
+        assert!(!resume.fully_played);
+        assert_eq!(resume.resume_position, Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn parses_top_content() {
+        let body = json!({"data": {"me": {"profile": {
+            "topArtists": {"items": [{"data": {"__typename": "Artist",
+                "uri": "spotify:artist:a1", "profile": {"name": "Band"},
+                "visuals": {"avatarImage": {"sources": [
+                    {"url": "https://example.com/a", "width": 640, "height": 640}]}}}}]},
+            "topTracks": {"items": []}
+        }}}});
+        let response: TopContentResponse = serde_json::from_value(body).unwrap();
+        let artists = response.data.me.profile.top_artists.unwrap().items;
+        assert!(matches!(artists[0].data, PartnerEntity::Artist(_)));
+    }
+
+    #[test]
+    fn reads_album_not_found() {
+        let body = json!({"data": {"albumUnion": {"__typename": "NotFound"}}});
+        let response: AlbumResponse = serde_json::from_value(body).unwrap();
+        assert!(matches!(response.data.album_union, AlbumUnion::NotFound));
+    }
+
+    #[test]
+    fn detects_stale_query_hash() {
+        let result = WebApi::check_query_response(
+            pathfinder::SEARCH,
+            StatusCode::BAD_REQUEST,
+            br#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#,
+        );
+        assert!(matches!(result, Err(Error::WebApiError(_))));
+        let ok =
+            WebApi::check_query_response(pathfinder::SEARCH, StatusCode::OK, br#"{"data":{}}"#);
+        assert!(ok.is_ok());
+    }
+}
