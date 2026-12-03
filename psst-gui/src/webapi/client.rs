@@ -135,6 +135,24 @@ impl WebApi {
         }
     }
 
+    /// Download a public file (no auth) of at most `limit` bytes.
+    pub fn get_bytes(&self, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|err| Error::WebApiError(err.to_string()))?;
+        if !response.status().is_success() {
+            return Err(Error::WebApiStatus(response.status().as_u16()));
+        }
+        response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|err| Error::WebApiError(err.to_string()))
+    }
+
     /// Install the authenticated core session, used to mint the first-party
     /// tokens that `api-partner.spotify.com` requires.
     pub fn set_session(&self, session: SessionService) {

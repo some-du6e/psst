@@ -36,6 +36,7 @@ pub mod artist;
 pub mod credits;
 pub mod episode;
 pub mod find;
+pub mod fonts;
 pub mod home;
 pub mod library;
 pub mod lyrics;

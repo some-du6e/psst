@@ -1,4 +1,7 @@
-use crate::{data::AppState, ui::theme};
+use crate::{
+    data::{AppState, Theme},
+    ui::{fonts, theme},
+};
 use druid::widget::prelude::*;
 
 pub struct ThemeScope<W> {
@@ -23,12 +26,25 @@ impl<W> ThemeScope<W> {
 
 impl<W: Widget<AppState>> Widget<AppState> for ThemeScope<W> {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut AppState, env: &Env) {
+        if let Event::Command(cmd) = event {
+            if let Some(files) = cmd.get(fonts::FONTS_READY) {
+                // Not handled, so every window and nested scope sees it.
+                fonts::install(ctx.text(), files);
+                self.set_env(data, env);
+                ctx.request_update();
+                ctx.request_layout();
+                ctx.request_paint();
+            }
+        }
         self.inner
             .event(ctx, event, data, self.cached_env.as_ref().unwrap_or(env))
     }
 
     fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, data: &AppState, env: &Env) {
         if let LifeCycle::WidgetAdded = &event {
+            if data.config.theme == Theme::Spotify {
+                fonts::ensure_loading(ctx.get_external_handle());
+            }
             self.set_env(data, env);
         }
         self.inner
@@ -37,6 +53,9 @@ impl<W: Widget<AppState>> Widget<AppState> for ThemeScope<W> {
 
     fn update(&mut self, ctx: &mut UpdateCtx, old_data: &AppState, data: &AppState, env: &Env) {
         if !data.config.theme.same(&old_data.config.theme) {
+            if data.config.theme == Theme::Spotify {
+                fonts::ensure_loading(ctx.get_external_handle());
+            }
             self.set_env(data, env);
             ctx.request_layout();
             ctx.request_paint();

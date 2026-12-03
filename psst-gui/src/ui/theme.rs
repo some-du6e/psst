@@ -4,6 +4,7 @@ use druid::{
 
 pub use druid::theme::*;
 
+use super::fonts;
 use crate::data::{AppState, Theme};
 
 pub fn grid(m: f64) -> f64 {
@@ -351,16 +352,27 @@ fn setup_spotify_layout(env: &mut Env) {
     env.set(SCROLLBAR_RADIUS, 16.0);
 
     // Spotify's own fonts (SpotifyMixUI, SpotifyMixUITitle) are not
-    // redistributable, so keep the system UI font with Spotify's sizes.
+    // redistributable. They are loaded at runtime from the user's Spotify
+    // install or Spotify's CDN (see `fonts`); until then, or if that fails,
+    // the system UI font is used with Spotify's sizes.
+    let loaded = fonts::loaded();
+    let body = loaded.map_or(FontFamily::SYSTEM_UI, |f| f.body.clone());
+    let title = loaded.map_or(FontFamily::SYSTEM_UI, |f| f.title.clone());
+    // SpotifyMixUI only ships Regular and Bold; Encore's labels use 700.
+    let medium = if loaded.is_some() {
+        FontWeight::BOLD
+    } else {
+        FontWeight::SEMI_BOLD
+    };
     env.set(
         UI_FONT,
-        FontDescriptor::new(FontFamily::SYSTEM_UI).with_size(SPOTIFY_TEXT_BODY_SMALL),
+        FontDescriptor::new(body.clone()).with_size(SPOTIFY_TEXT_BODY_SMALL),
     );
     env.set(
         UI_FONT_MEDIUM,
-        FontDescriptor::new(FontFamily::SYSTEM_UI)
+        FontDescriptor::new(body.clone())
             .with_size(SPOTIFY_TEXT_BODY_SMALL)
-            .with_weight(FontWeight::SEMI_BOLD),
+            .with_weight(medium),
     );
     env.set(
         UI_FONT_MONO,
@@ -372,14 +384,14 @@ fn setup_spotify_layout(env: &mut Env) {
     // `encore-text-title-small`: larger (24px), weight 700.
     env.set(
         TITLE_FONT,
-        FontDescriptor::new(FontFamily::SYSTEM_UI)
+        FontDescriptor::new(title)
             .with_size(SPOTIFY_TEXT_TITLE_SMALL)
             .with_weight(FontWeight::BOLD),
     );
     // `encore-text-body-medium-bold`: base (16px), weight 700.
     env.set(
         CARD_TITLE_FONT,
-        FontDescriptor::new(FontFamily::SYSTEM_UI)
+        FontDescriptor::new(body)
             .with_size(SPOTIFY_TEXT_BODY_MEDIUM)
             .with_weight(FontWeight::BOLD),
     );
