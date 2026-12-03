@@ -2224,10 +2224,10 @@ impl RequestBuilder {
     }
 }
 
-/// Spotify DJ. DJ is a playlist only in name: the Spotify apps read its
-/// `lexicon_context_url` attribute and load the songs from Spotify's DJ
-/// session service instead, one short segment at a time.
-pub const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+/// Spotify DJ (`spotify:playlist:37i9dQZF1EYkqdzj48dyYq`) is a playlist only
+/// in name: the Spotify apps read its `lexicon_context_url` attribute and load
+/// the songs from Spotify's DJ session service instead, one short segment at
+/// a time.
 const DJ_FIRST_PAGE: &str =
     "lexicon-session-provider/context-resolve/v2/session?contextUri=spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 
