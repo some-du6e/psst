@@ -18,6 +18,9 @@ impl Query {
     }
 }
 
+// Both library mutations share one document.
+const LIBRARY_MUTATIONS: &str = "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148";
+
 // Albums, singles and compilations share one document, selected by the
 // operation name.
 const DISCOGRAPHY: &str = "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599";
@@ -54,3 +57,5 @@ pub const SAVED_TRACKS: Query = Query::new(
     "fetchLibraryTracks",
     "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
 );
+pub const ADD_TO_LIBRARY: Query = Query::new("addToLibrary", LIBRARY_MUTATIONS);
+pub const REMOVE_FROM_LIBRARY: Query = Query::new("removeFromLibrary", LIBRARY_MUTATIONS);
