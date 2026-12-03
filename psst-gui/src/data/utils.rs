@@ -49,9 +49,6 @@ pub struct Page<T: Clone> {
         bound(deserialize = "T: Deserialize<'de>")
     )]
     pub items: Vector<T>,
-    pub limit: usize,
-    pub offset: usize,
-    pub total: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Data, Deserialize, Serialize)]

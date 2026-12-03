@@ -18,6 +18,9 @@ impl Query {
     }
 }
 
+// An album's first page and its further track pages share one document.
+const ALBUM_DOCUMENT: &str = "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f";
+
 // Both library mutations share one document.
 const LIBRARY_MUTATIONS: &str = "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148";
 
@@ -70,4 +73,18 @@ pub const PROFILE: Query = Query::new(
 pub const TOP_CONTENT: Query = Query::new(
     "userTopContent",
     "61b7353d3625780022dbc63d459eb64cd609e7e5e2a820f9160d65030efe2e15",
+);
+pub const ARTIST_MINIMAL: Query = Query::new(
+    "queryArtistMinimal",
+    "53d3f76582c49ad0a05dc685955f20dc2a5f2209b192e5446e5e4e623ce23a48",
+);
+pub const ALBUM: Query = Query::new("getAlbum", ALBUM_DOCUMENT);
+pub const ALBUM_TRACKS: Query = Query::new("queryAlbumTracks", ALBUM_DOCUMENT);
+pub const SHOW: Query = Query::new(
+    "queryShowMetadataV2",
+    "7bf63b90dd8f0390e0973bf9ad40ee340732153ee45d942d251183aaa35d4714",
+);
+pub const SHOW_EPISODES: Query = Query::new(
+    "queryPodcastEpisodes",
+    "3539d746cf882f3909660de40b4ef472b3f5893a0761d617c282541de5d412c5",
 );

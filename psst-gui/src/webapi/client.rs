@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use druid::{
@@ -40,10 +40,10 @@ use crate::{
     cmd,
     data::{
         self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
-        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode,
-        HomeShortcut, Image, MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations,
-        RecommendationsRequest, SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track,
-        TrackId, TrackLines, UserProfile,
+        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, Copyright, CopyrightType,
+        DatePrecision, Episode, EpisodeId, HomeShortcut, Image, MixedView, Nav, Playlist,
+        PublicUser, Range, Recommendations, RecommendationsRequest, ResumePoint, SearchResults,
+        SearchTopic, Show, ShowLink, SpotifyUrl, Track, TrackId, TrackLines, UserProfile,
     },
     error::Error,
     ui::credits::TrackCredits,
@@ -310,16 +310,7 @@ impl WebApi {
         query: Query,
         variables: serde_json::Value,
     ) -> Result<T, Error> {
-        let request = Self::pathfinder_request(query, variables);
-        let response = Self::retry_rate_limited(|| self.request(&request))?;
-        let status = response.status();
-        let body = {
-            let mut reader = response.into_body().into_reader();
-            let mut body = Vec::new();
-            reader.read_to_end(&mut body)?;
-            body
-        };
-        Self::check_query_response(query, status, &body)?;
+        let (body, _) = self.query_body(query, variables, None)?;
         Ok(serde_json::from_slice(&body)?)
     }
 
@@ -331,10 +322,29 @@ impl WebApi {
         bucket: &str,
         key: &str,
     ) -> Result<Cached<T>, Error> {
-        if let Some(file) = self.cache.get(bucket, key) {
-            let cached_at = file.metadata()?.modified()?;
-            let value = serde_json::from_reader(file)?;
-            return Ok(Cached::new(value, cached_at));
+        let (body, cached_at) = self.query_body(query, variables, Some((bucket, key)))?;
+        let value = serde_json::from_slice(&body)?;
+        Ok(match cached_at {
+            Some(at) => Cached::new(value, at),
+            None => Cached::fresh(value),
+        })
+    }
+
+    /// The raw response to a query, from the cache `(bucket, key)` when it has
+    /// one, along with when it was cached.
+    fn query_body(
+        &self,
+        query: Query,
+        variables: serde_json::Value,
+        cache: Option<(&str, &str)>,
+    ) -> Result<(Vec<u8>, Option<SystemTime>), Error> {
+        if let Some((bucket, key)) = cache {
+            if let Some(mut file) = self.cache.get(bucket, key) {
+                let cached_at = file.metadata()?.modified()?;
+                let mut body = Vec::new();
+                file.read_to_end(&mut body)?;
+                return Ok((body, Some(cached_at)));
+            }
         }
         let request = Self::pathfinder_request(query, variables);
         let response = Self::retry_rate_limited(|| self.request(&request))?;
@@ -346,9 +356,10 @@ impl WebApi {
             body
         };
         Self::check_query_response(query, status, &body)?;
-        let value = serde_json::from_slice(&body)?;
-        self.cache.set(bucket, key, &body);
-        Ok(Cached::fresh(value))
+        if let Some((bucket, key)) = cache {
+            self.cache.set(bucket, key, &body);
+        }
+        Ok((body, None))
     }
 
     /// Turn a failed GraphQL response into an error, and say loudly when the
@@ -430,54 +441,6 @@ impl WebApi {
             self.cache.set(bucket, key, &body);
             Ok(Cached::fresh(value))
         }
-    }
-
-    /// Iterate a paginated result set by sending `request` with added
-    /// pagination parameters.  Mostly used through `load_all_pages`.
-    fn for_all_pages<T: DeserializeOwned + Clone>(
-        &self,
-        request: &RequestBuilder,
-        mut func: impl FnMut(Page<T>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        // TODO: Some result sets, like very long playlists and saved tracks/albums can
-        // be very big.  Implement virtualized scrolling and lazy-loading of results.
-        let mut limit = 50;
-        let mut offset = 0;
-        loop {
-            let req = request
-                .clone()
-                .query("limit".to_string(), limit.to_string())
-                .query("offset".to_string(), offset.to_string());
-            let page: Page<T> = self.load(&req)?;
-
-            let page_total = page.total;
-            let page_offset = page.offset;
-            let page_limit = page.limit;
-            func(page)?;
-
-            if page_total > offset && offset < self.paginated_limit {
-                limit = page_limit;
-                offset = page_offset + page_limit;
-            } else {
-                break Ok(());
-            }
-        }
-    }
-
-    /// Load a paginated result set by sending `request` with added pagination
-    /// parameters and return the aggregated results.  Use with GET requests.
-    fn load_all_pages<T: DeserializeOwned + Clone>(
-        &self,
-        request: &RequestBuilder,
-    ) -> Result<Vector<T>, Error> {
-        let mut results = Vector::new();
-
-        self.for_all_pages(request, |page| {
-            results.append(page.items);
-            Ok(())
-        })?;
-
-        Ok(results)
     }
 
     /// Collect a result set that pathfinder pages by offset.  `load` gets the
@@ -1420,11 +1383,35 @@ impl ReleaseDate {
 
 /// Artist endpoints.
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/get-artist/
+    /// An artist's name and picture, for opening a link to them.
     pub fn get_artist(&self, id: &str) -> Result<Artist, Error> {
-        let request = &RequestBuilder::new(format!("v1/artists/{id}"), Method::Get, None);
-        let result = self.load_cached(request, "artist", id)?;
-        Ok(result.data)
+        #[derive(Deserialize)]
+        struct Response {
+            data: ResponseData,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ResponseData {
+            artist_union: ArtistUnion,
+        }
+        #[derive(Deserialize)]
+        struct ArtistUnion {
+            profile: Option<ReleaseArtistProfile>,
+            visuals: Option<PartnerVisuals>,
+        }
+
+        let variables = json!({ "uri": format!("spotify:artist:{id}") });
+        let response: Response = self.query(pathfinder::ARTIST_MINIMAL, variables)?;
+        let union = response.data.artist_union;
+        let profile = union
+            .profile
+            .ok_or_else(|| Error::WebApiError(format!("Artist {id} not found")))?;
+        Ok(PartnerArtist {
+            uri: id.to_string(),
+            profile,
+            visuals: union.visuals,
+        }
+        .to_artist())
     }
 
     // Albums, singles, compilations and appears-on each come from a separate
@@ -1667,51 +1654,281 @@ impl WebApi {
     }
 }
 
+// `getAlbum` / `queryAlbumTracks` response.
+#[derive(Deserialize)]
+struct AlbumResponse {
+    data: AlbumResponseData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumResponseData {
+    album_union: AlbumUnion,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum AlbumUnion {
+    Album(Box<PartnerAlbumPage>),
+    #[serde(other)]
+    NotFound,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerAlbumPage {
+    #[serde(flatten)]
+    album: PartnerAlbumEntity,
+    label: Option<Arc<str>>,
+    copyright: Option<PartnerCopyrights>,
+    #[serde(default)]
+    tracks_v2: PartnerAlbumTracks,
+}
+
+#[derive(Deserialize)]
+struct PartnerCopyrights {
+    #[serde(default)]
+    items: Vec<PartnerCopyright>,
+}
+
+#[derive(Deserialize)]
+struct PartnerCopyright {
+    #[serde(default)]
+    text: Arc<str>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerAlbumTracks {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    items: Vec<PartnerAlbumTrack>,
+}
+
+#[derive(Deserialize)]
+struct PartnerAlbumTrack {
+    track: Option<PartnerTrack>,
+}
+
 /// Album endpoints.
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/get-an-album/
+    fn fetch_album(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<PartnerAlbumPage, Error> {
+        let query = if offset == 0 {
+            pathfinder::ALBUM
+        } else {
+            pathfinder::ALBUM_TRACKS
+        };
+        let variables = json!({
+            "uri": format!("spotify:album:{id}"),
+            "locale": "",
+            "offset": offset,
+            "limit": limit,
+        });
+        let response: AlbumResponse = self.query(query, variables)?;
+        match response.data.album_union {
+            AlbumUnion::Album(album) => Ok(*album),
+            AlbumUnion::NotFound => Err(Error::WebApiError(format!("Album {id} not found"))),
+        }
+    }
+
     pub fn get_album(&self, id: &str) -> Result<Cached<Arc<Album>>, Error> {
-        let request = &RequestBuilder::new(format!("v1/albums/{id}"), Method::Get, None)
-            .query("market", "from_token");
-        let result = self.load_cached(request, "album", id)?;
-        Ok(result)
+        const PAGE: usize = 50;
+
+        let page = self.fetch_album(id, 0, PAGE)?;
+        let mut album = page.album.to_album();
+        album.label = page.label.unwrap_or_else(|| "".into());
+        album.copyrights = page
+            .copyright
+            .map(|copyright| copyright.items)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|copyright| Copyright {
+                text: copyright.text,
+                kind: match copyright.kind.as_deref() {
+                    Some("P") => CopyrightType::Performance,
+                    _ => CopyrightType::Copyright,
+                },
+            })
+            .collect();
+
+        let total = page.tracks_v2.total_count;
+        let mut items = page.tracks_v2.items;
+        while items.len() < total {
+            let more = self.fetch_album(id, items.len(), PAGE)?.tracks_v2.items;
+            if more.is_empty() {
+                break;
+            }
+            items.extend(more);
+        }
+        album.tracks = items
+            .into_iter()
+            .filter_map(|item| item.track)
+            .enumerate()
+            .filter_map(|(pos, track)| track.to_track(pos).map(Arc::new))
+            .collect();
+        Ok(Cached::fresh(Arc::new(album)))
+    }
+}
+
+// `queryShowMetadataV2` / `queryPodcastEpisodes` response.
+#[derive(Deserialize)]
+struct ShowResponse {
+    data: ShowResponseData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShowResponseData {
+    podcast_union_v2: ShowUnion,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum ShowUnion {
+    Podcast(Box<PartnerShowPage>),
+    #[serde(other)]
+    NotFound,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerShowPage {
+    #[serde(flatten)]
+    show: PartnerShow,
+    episodes_v2: Option<PartnerEpisodes>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerEpisodes {
+    #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
+    items: Vec<PartnerEpisodeItem>,
+}
+
+#[derive(Deserialize)]
+struct PartnerEpisodeItem {
+    entity: Wrapped<PartnerEpisodeEntity>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum PartnerEpisodeEntity {
+    Episode(Box<PartnerEpisode>),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerEpisode {
+    uri: String,
+    #[serde(default)]
+    name: Arc<str>,
+    description: Option<String>,
+    duration: Option<PartnerDuration>,
+    #[serde(default)]
+    cover_art: CoverArt,
+    release_date: Option<PartnerDate>,
+    played_state: Option<PartnerPlayedState>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartnerPlayedState {
+    #[serde(default)]
+    play_position_milliseconds: u64,
+    #[serde(default)]
+    state: String,
+}
+
+impl PartnerEpisode {
+    fn to_episode(&self, show: &ShowLink) -> Option<Episode> {
+        let id = ItemId::from_base62(&uri_id(&self.uri), ItemIdType::Podcast)?;
+        let (release_date, release_date_precision) = self
+            .release_date
+            .as_ref()
+            .map(PartnerDate::to_date)
+            .unwrap_or((None, None));
+        Some(Episode {
+            id: EpisodeId(id),
+            name: self.name.clone(),
+            show: show.clone(),
+            images: self.cover_art.images(),
+            description: sanitize_html_string(self.description.as_deref().unwrap_or_default()),
+            languages: Vector::new(),
+            duration: Duration::from_millis(
+                self.duration.as_ref().map_or(0, |d| d.total_milliseconds),
+            ),
+            release_date,
+            release_date_precision,
+            resume_point: self.played_state.as_ref().map(|played| ResumePoint {
+                fully_played: played.state == "COMPLETED",
+                resume_position: Duration::from_millis(played.play_position_milliseconds),
+            }),
+        })
     }
 }
 
 /// Show endpoints. (Podcasts)
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/get-a-show/Add commentMore actions
-    pub fn get_show(&self, id: &str) -> Result<Cached<Arc<Show>>, Error> {
-        let request = &RequestBuilder::new(format!("v1/shows/{id}"), Method::Get, None)
-            .query("market", "from_token");
-
-        let result = self.load_cached(request, "show", id)?;
-
-        Ok(result)
+    fn fetch_show(
+        &self,
+        query: Query,
+        variables: serde_json::Value,
+    ) -> Result<PartnerShowPage, Error> {
+        let response: ShowResponse = self.query(query, variables)?;
+        match response.data.podcast_union_v2 {
+            ShowUnion::Podcast(show) => Ok(*show),
+            ShowUnion::NotFound => Err(Error::WebApiError("Show not found".to_string())),
+        }
     }
 
-    // https://developer.spotify.com/documentation/web-api/reference/get-a-shows-episodes
+    pub fn get_show(&self, id: &str) -> Result<Cached<Arc<Show>>, Error> {
+        let variables = json!({
+            "uri": format!("spotify:show:{id}"),
+            "includeContentCapabilityTrait": false,
+            "includeEpisodeContentRatingsV2": false,
+        });
+        let page = self.fetch_show(pathfinder::SHOW, variables)?;
+        Ok(Cached::fresh(Arc::new(page.show.to_show())))
+    }
+
     pub fn get_show_episodes(&self, link: &ShowLink) -> Result<Vector<Arc<Episode>>, Error> {
-        let request =
-            &RequestBuilder::new(format!("v1/shows/{}/episodes", link.id), Method::Get, None)
-                .query("market", "from_token");
-        let mut episodes: Vector<Arc<Episode>> = self.load_all_pages(request)?;
-        for episode in episodes.iter_mut() {
-            Arc::make_mut(episode).show = link.clone();
-        }
-        Ok(episodes)
+        let items = self.load_by_offset(50, |offset, limit| {
+            let variables = json!({
+                "uri": format!("spotify:show:{}", link.id),
+                "offset": offset,
+                "limit": limit,
+                "includeEpisodeContentRatingsV2": false,
+            });
+            let episodes = self
+                .fetch_show(pathfinder::SHOW_EPISODES, variables)?
+                .episodes_v2
+                .ok_or_else(|| Error::WebApiError("Show has no episode list".to_string()))?;
+            Ok((episodes.items, episodes.total_count))
+        })?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| match item.entity.data {
+                PartnerEpisodeEntity::Episode(episode) => episode.to_episode(link).map(Arc::new),
+                PartnerEpisodeEntity::Other => None,
+            })
+            .collect())
     }
 }
 
 /// Track endpoints.
 impl WebApi {
-    // https://developer.spotify.com/documentation/web-api/reference/get-track
-    pub fn get_track(&self, id: &str) -> Result<Arc<Track>, Error> {
-        let request = &RequestBuilder::new(format!("v1/tracks/{id}"), Method::Get, None)
-            .query("market", "from_token");
-        self.load(request)
-    }
-
     pub fn get_track_credits(&self, track_id: &str) -> Result<TrackCredits, Error> {
         let request = &RequestBuilder::new(
             format!("track-credits-view/v0/experimental/{track_id}/credits"),
@@ -2460,7 +2677,7 @@ impl WebApi {
             SpotifyUrl::Album(id) => Nav::AlbumDetail(self.get_album(id)?.data.link(), None),
             SpotifyUrl::Show(id) => Nav::ShowDetail(self.get_show(id)?.data.link()),
             SpotifyUrl::Track(id) => {
-                let track = self.get_track(id)?;
+                let track = self.get_track_metadata(id, 0)?;
                 let album = track.album.clone().ok_or_else(|| {
                     Error::WebApiError("Track was found but has no album".to_string())
                 })?;

@@ -33,7 +33,7 @@ use druid::{
 use psst_core::{item_id::ItemId, session::SessionService};
 
 pub use crate::data::{
-    album::{Album, AlbumDetail, AlbumLink, AlbumType, DatePrecision},
+    album::{Album, AlbumDetail, AlbumLink, AlbumType, Copyright, CopyrightType, DatePrecision},
     artist::{
         Artist, ArtistAlbums, ArtistDetail, ArtistInfo, ArtistLink, ArtistOverview, ArtistStats,
     },
@@ -55,11 +55,13 @@ pub use crate::data::{
         RecommendationsRequest, Toggled,
     },
     search::{Search, SearchResults, SearchTopic},
-    show::{Episode, LastEpisode, Show, ShowDetail, ShowEpisodes, ShowLink},
+    show::{
+        Episode, EpisodeId, LastEpisode, ResumePoint, Show, ShowDetail, ShowEpisodes, ShowLink,
+    },
     slider_scroll_scale::SliderScrollScale,
     track::{AudioAnalysis, Track, TrackId, TrackLines},
     user::{PublicUser, UserProfile},
-    utils::{Cached, Float64, Image, Page},
+    utils::{Cached, Float64, Image},
 };
 use crate::ui::credits::TrackCredits;
 

@@ -43,7 +43,7 @@ pub fn panel_widget() -> impl Widget<AppState> {
         })
         .on_command_async(
             cmd::RESTORE_LAST_TRACK,
-            |track_id: TrackId| WebApi::global().get_track(&track_id.0.to_base62()),
+            |track_id: TrackId| WebApi::global().get_track_metadata(&track_id.0.to_base62(), 0),
             |_, _, _| {},
             |ctx, _, (_, result)| match result {
                 Ok(track) => {
