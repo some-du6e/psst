@@ -147,7 +147,7 @@ impl Cdn {
             .unwrap_or_default();
         let user_agent = format!(
             "Spotify/{} {}/0 (psst)",
-            crate::system_info::SPOTIFY_SEMANTIC_VERSION,
+            crate::system_info::SPOTIFY_PROTOCOL_VERSION,
             if cfg!(windows) { "Win32" } else { "Linux" }
         );
         log::info!("native PlayPlay: requesting file license");

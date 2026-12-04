@@ -353,12 +353,19 @@ fn make_packet(prefix: &[u8], data: &[u8]) -> Vec<u8> {
 fn client_hello(public_key: Vec<u8>, nonce: Vec<u8>) -> Vec<u8> {
     use librespot_protocol::keyexchange::*;
 
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Platform::PLATFORM_WIN32_X86_64,
+        ("windows", _) => Platform::PLATFORM_WIN32_X86,
+        ("macos", _) => Platform::PLATFORM_OSX_X86_64,
+        ("linux", "x86_64") => Platform::PLATFORM_LINUX_X86_64,
+        _ => Platform::PLATFORM_LINUX_X86,
+    };
     let hello = ClientHello {
         build_info: MessageField::some(BuildInfo {
-            platform: Some(Platform::PLATFORM_LINUX_X86.into()),
+            platform: Some(platform.into()),
             product: Some(Product::PRODUCT_PARTNER.into()),
             product_flags: vec![],
-            version: Some(109_800_078),
+            version: Some(crate::system_info::SPOTIFY_PROTOCOL_VERSION),
             special_fields: SpecialFields::new(),
         }),
         cryptosuites_supported: vec![Cryptosuite::CRYPTO_SUITE_SHANNON.into()],
@@ -436,6 +443,18 @@ fn client_response_encrypted(credentials: Credentials) -> ShannonMsg {
         ClientResponseEncrypted, CpuFamily, LoginCredentials, Os, SystemInfo,
     };
 
+    let os = match std::env::consts::OS {
+        "windows" => Os::OS_WINDOWS,
+        "macos" => Os::OS_OSX,
+        "linux" => Os::OS_LINUX,
+        _ => Os::default(),
+    };
+    let cpu = match std::env::consts::ARCH {
+        "x86_64" => CpuFamily::CPU_X86_64,
+        "x86" => CpuFamily::CPU_X86,
+        "arm" | "aarch64" => CpuFamily::CPU_ARM,
+        _ => CpuFamily::default(),
+    };
     let response = ClientResponseEncrypted {
         login_credentials: MessageField::some(LoginCredentials {
             username: credentials.username,
@@ -446,8 +465,8 @@ fn client_response_encrypted(credentials: Credentials) -> ShannonMsg {
         system_info: MessageField::some(SystemInfo {
             device_id: Some(crate::system_info::device_id().to_string()),
             system_information_string: Some("librespot_but_actually_psst".to_string()),
-            os: Some(Os::default().into()),
-            cpu_family: Some(CpuFamily::default().into()),
+            os: Some(os.into()),
+            cpu_family: Some(cpu.into()),
             ..SystemInfo::default()
         }),
         ..ClientResponseEncrypted::default()
