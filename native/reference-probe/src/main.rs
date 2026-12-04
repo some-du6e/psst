@@ -167,16 +167,16 @@ async fn bearer_license(
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
     if args.len() < 3
-        || args.len() > 6
+        || args.len() > 7
         || args.iter().skip(3).any(|arg| {
             !matches!(
                 arg.to_str(),
-                Some("--v2-compat" | "--bearer-only" | "--webapi-token")
+                Some("--v2-compat" | "--bearer-only" | "--webapi-token" | "--widevine-certificate")
             )
         })
     {
         return Err(
-            "expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only] [--webapi-token]"
+            "expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only] [--webapi-token] [--widevine-certificate]"
                 .into(),
         );
     }
@@ -188,6 +188,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .skip(3)
         .any(|arg| arg.to_str() == Some("--webapi-token"));
+    let widevine_certificate = args
+        .iter()
+        .skip(3)
+        .any(|arg| arg.to_str() == Some("--widevine-certificate"));
+    if widevine_certificate && v2_compat {
+        return Err("Widevine certificate and PlayPlay v2 modes cannot be combined".into());
+    }
     let bearer_only = use_webapi
         || args
             .iter()
@@ -218,6 +225,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .ok_or("unsupported stored credential type")?,
     };
+    if widevine_certificate {
+        let session = reference::session::Session::new(Default::default(), None);
+        tokio::time::timeout(Duration::from_secs(30), session.connect(credentials, false))
+            .await??;
+        let endpoint = "/widevine-license/v1/audio/license";
+        // Widevine's service-certificate request contains no device keys or media license.
+        let request = [8, 4];
+        println!(
+            "reference probe: requesting Widevine service certificate; no decryption attempted"
+        );
+        let response = if bearer_only {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                bearer_license(&session, endpoint, &request, oauth_token.as_deref()),
+            )
+            .await??
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                session
+                    .spclient()
+                    .request(&http::Method::POST, endpoint, None, Some(&request)),
+            )
+            .await??
+            .to_vec()
+        };
+        session.shutdown();
+        if response.len() <= 128 || response.len() > 65536 || response[..2] != [8, 5] {
+            return Err(format!(
+                "unexpected service-certificate response, bytes={}",
+                response.len()
+            )
+            .into());
+        }
+        println!(
+            "reference probe: Widevine service certificate received, bytes={}; playback untested",
+            response.len()
+        );
+        return Ok(());
+    }
     let native = SessionService::with_config(SessionConfig {
         login_creds: config.credentials,
         proxy_url: None,
@@ -283,7 +330,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             native.shutdown();
             return Ok(());
         }
-        Err(_) => println!("reference probe: original backend ordinary AP audio key failed"),
+        Err(err) => {
+            println!("reference probe: original backend ordinary AP audio key failed: {err}")
+        }
     }
     println!("reference probe: authenticated; requesting file license version {version}");
     let seconds = std::time::SystemTime::now()
