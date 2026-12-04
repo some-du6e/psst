@@ -8,6 +8,70 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+fn service_certificate(envelope: &[u8]) -> Result<Vec<u8>> {
+    fn varint(bytes: &[u8], position: &mut usize) -> Result<u64> {
+        let mut value = 0;
+        for shift in (0..70).step_by(7) {
+            let byte = *bytes
+                .get(*position)
+                .ok_or("truncated certificate envelope")?;
+            *position += 1;
+            if shift == 63 && byte > 1 {
+                return Err("certificate varint overflow".into());
+            }
+            value |= u64::from(byte & 127) << shift;
+            if byte < 128 {
+                return Ok(value);
+            }
+        }
+        Err("certificate varint overflow".into())
+    }
+    if envelope.len() > 65536 {
+        return Err("certificate envelope exceeds bound".into());
+    }
+    let (mut position, mut kind, mut certificate) = (0, None, None);
+    while position < envelope.len() {
+        let tag = varint(envelope, &mut position)?;
+        if tag >> 3 == 0 || tag >> 3 > 0x1fffffff {
+            return Err("invalid certificate field".into());
+        }
+        if tag == 8 {
+            if kind.replace(varint(envelope, &mut position)?).is_some() {
+                return Err("duplicate certificate message type".into());
+            }
+            continue;
+        }
+        let length = match tag & 7 {
+            0 => {
+                varint(envelope, &mut position)?;
+                continue;
+            }
+            1 => 8,
+            2 => usize::try_from(varint(envelope, &mut position)?)?,
+            5 => 4,
+            _ => return Err("unsupported certificate field type".into()),
+        };
+        let end = position
+            .checked_add(length)
+            .filter(|end| *end <= envelope.len())
+            .ok_or("truncated certificate field")?;
+        if tag == 18
+            && certificate
+                .replace(envelope[position..end].to_vec())
+                .is_some()
+        {
+            return Err("duplicate certificate payload".into());
+        }
+        position = end;
+    }
+    if kind != Some(5) {
+        return Err("expected Widevine service certificate message".into());
+    }
+    certificate
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| "service certificate payload is missing".into())
+}
+
 async fn license(session: &Session, body: &[u8]) -> Result<Vec<u8>> {
     tokio::time::timeout(
         Duration::from_secs(30),
@@ -304,7 +368,7 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
-    use super::{hls_pssh, manifest_files, metadata_files};
+    use super::{hls_pssh, manifest_files, metadata_files, service_certificate};
     use serde_json::json;
 
     #[test]
@@ -352,6 +416,21 @@ mod tests {
         .unwrap()
         .is_none());
         assert!(hls_pssh("not a playlist").is_err());
+    }
+
+    #[test]
+    fn service_certificate_unwraps_only_the_expected_message_type() {
+        let envelope = [8, 5, 18, 3, 10, 1, 42];
+        assert_eq!(service_certificate(&envelope).unwrap(), vec![10, 1, 42]);
+        for length in 0..envelope.len() {
+            assert!(service_certificate(&envelope[..length]).is_err());
+        }
+        assert!(service_certificate(&[8, 1, 18, 1, 42]).is_err());
+        assert!(service_certificate(&[8, 5, 18, 1, 42, 18, 1, 43]).is_err());
+        assert!(
+            service_certificate(&[8, 5, 18, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2])
+                .is_err()
+        );
     }
 }
 
@@ -401,7 +480,11 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
             .await?
             .ok_or("track metadata contains no usable Widevine PSSH")?,
     };
-    let certificate = license(session, &[8, 4]).await?;
+    let certificate = service_certificate(&license(session, &[8, 4]).await?)?;
+    println!(
+        "native Widevine probe: unwrapped signed service certificate, bytes={}",
+        certificate.len()
+    );
     let helper = env::current_exe()?
         .parent()
         .ok_or("probe directory is missing")?
