@@ -10,6 +10,7 @@ publish = false
 psst-core = { path = "../../psst-core", features = ["cpal"] }
 librespot-core-reference = { package = "librespot-core", git = "https://github.com/klockky/librespot.git", rev = "ebacab525375858be6932cbc6c9867d74c957f7a", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-protocol = "0.7.1"
+librespot-protocol-reference = { package = "librespot-protocol", git = "https://github.com/klockky/librespot.git", rev = "ebacab525375858be6932cbc6c9867d74c957f7a" }
 protobuf = "3"
 http = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

@@ -37,7 +37,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let credentials = reference::authentication::Credentials {
         username: config.credentials.username.clone(),
         auth_data: config.credentials.auth_data.clone(),
-        auth_type: reference::protocol::authentication::AuthenticationType::from_i32(
+        auth_type: librespot_protocol_reference::authentication::AuthenticationType::from_i32(
             config.credentials.auth_type as i32,
         )
         .ok_or("unsupported stored credential type")?,
