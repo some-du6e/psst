@@ -453,6 +453,32 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
     if matches!(tab, AccountTab::InPreferences) {
         col = col
             .with_spacer(theme::grid(2.0))
+            .with_child(Label::new("Spotify Soloist").with_font(theme::UI_FONT_MEDIUM))
+            .with_spacer(theme::grid(1.0))
+            .with_child(
+                Label::new(
+                    "Plays songs, podcasts and DJ through Spotify Soloist, Spotify's own \
+                     player, for accounts Spotify no longer lets psst play. Paste your key \
+                     from developer.spotify.com/dashboard (Spotify Soloist API Key), then \
+                     restart psst and pick \"psst\" once in a Spotify app's device list.",
+                )
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .with_line_break_mode(LineBreaking::WordWrap),
+            )
+            .with_spacer(theme::grid(1.0))
+            .with_child(
+                TextBox::new()
+                    .with_placeholder("Soloist API key (optional)")
+                    .fix_width(theme::grid(40.0))
+                    .lens(AppState::config.then(Config::soloist_api_key).map(
+                        |opt: &Option<String>| opt.clone().unwrap_or_default(),
+                        |opt: &mut Option<String>, val: String| {
+                            let val = val.trim().to_string();
+                            *opt = if val.is_empty() { None } else { Some(val) };
+                        },
+                    )),
+            )
+            .with_spacer(theme::grid(2.0))
             .with_child(Label::new("Last.fm Account").with_font(theme::UI_FONT_MEDIUM))
             .with_spacer(theme::grid(1.0))
             .with_child(

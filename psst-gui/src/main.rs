@@ -6,6 +6,7 @@ mod controller;
 mod data;
 mod delegate;
 mod error;
+mod soloist;
 mod ui;
 mod webapi;
 mod widget;

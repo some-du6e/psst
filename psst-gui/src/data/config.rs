@@ -134,6 +134,9 @@ pub struct Config {
     /// User-provided Spotify Developer Client ID for Web API calls.
     /// Register one at https://developer.spotify.com/dashboard
     pub webapi_client_id: Option<String>,
+    /// The user's own Spotify Soloist API key. When set, songs, podcasts and
+    /// DJ play through Spotify Soloist instead of psst's built-in engine.
+    pub soloist_api_key: Option<String>,
     /// Cached Web API OAuth token (access + refresh + expiry).
     #[data(ignore)]
     webapi_token: Option<WebApiToken>,
@@ -163,6 +166,7 @@ impl Default for Config {
             lastfm_api_secret: None,
             lastfm_enable: false,
             webapi_client_id: None,
+            soloist_api_key: None,
             webapi_token: None,
         }
     }
@@ -245,6 +249,13 @@ impl Config {
             login_creds: self.credentials.clone().expect("Missing credentials"),
             proxy_url: Config::proxy(),
         }
+    }
+
+    pub fn soloist_api_key_value(&self) -> Option<&str> {
+        self.soloist_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| crate::soloist::looks_like_key(key))
     }
 
     pub fn webapi_client_id_value(&self) -> Option<&str> {

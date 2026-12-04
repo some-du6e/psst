@@ -32,6 +32,10 @@ use crate::{
         AppState, Config, NowPlaying, Playable, Playback, PlaybackOrigin, PlaybackState,
         QueueBehavior, QueueEntry, Track,
     },
+    soloist::{
+        Soloist, SoloistCommand, SoloistDirs, SoloistStatus, SoloistTrack, SoloistUpdate,
+        DJ_URI, SOLOIST_UPDATE,
+    },
     ui::lyrics,
     webapi::WebApi,
 };
@@ -51,6 +55,11 @@ pub struct PlaybackController {
     dj_next: Option<Arc<str>>,
     dj_fetching: bool,
     event_sink: Option<ExtEventSink>,
+    /// Spotify Soloist, when the user set a Soloist key: every playback
+    /// command goes there instead of psst's own engine.
+    soloist: Option<Soloist>,
+    soloist_status: Option<SoloistStatus>,
+    soloist_playing: bool,
 }
 fn init_scrobbler_instance(data: &AppState) -> Option<Scrobbler> {
     if data.config.lastfm_enable {
@@ -100,6 +109,9 @@ impl PlaybackController {
             dj_next: None,
             dj_fetching: false,
             event_sink: None,
+            soloist: None,
+            soloist_status: None,
+            soloist_playing: false,
         }
     }
 
@@ -396,7 +408,116 @@ impl PlaybackController {
             }));
     }
 
+    /// Sends `command` to Soloist, if it is the engine. True when it is.
+    fn soloist(&self, command: SoloistCommand) -> bool {
+        match &self.soloist {
+            Some(soloist) => {
+                soloist.send(command);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The queue as Soloist commands: an album, playlist or show plays as
+    /// its context from the chosen item, so Soloist keeps the order and goes
+    /// on after the list; anything else plays as a list.
+    fn soloist_play(&self, items: &Vector<QueueEntry>, position: usize) -> bool {
+        let Some(soloist) = &self.soloist else {
+            return false;
+        };
+        let uris: Vec<String> = items
+            .iter()
+            .filter(|entry| !entry.item.is_speech())
+            .filter_map(|entry| entry.item.id().to_uri())
+            .collect();
+        let position = items
+            .iter()
+            .take(position)
+            .filter(|entry| !entry.item.is_speech())
+            .count()
+            .min(uris.len().saturating_sub(1));
+        soloist.send(SoloistCommand::PlayList { uris, position });
+        true
+    }
+
+    /// Soloist's reports as psst's playback state.
+    fn soloist_update(&mut self, ctx: &mut EventCtx, data: &mut AppState, update: SoloistUpdate) {
+        match update {
+            SoloistUpdate::Status(status) => {
+                if self.soloist_status.as_ref() != Some(&status) {
+                    match &status {
+                        SoloistStatus::Downloading => {
+                            data.info_alert("Downloading Spotify Soloist…")
+                        }
+                        SoloistStatus::NeedsPairing => data.info_alert(format!(
+                            "Open Spotify on your phone or another device, tap the devices \
+                             button and choose \"{}\". You only do this once.",
+                            crate::soloist::DEVICE_NAME
+                        )),
+                        SoloistStatus::Ready => {
+                            data.info_alert("Spotify Soloist is ready.");
+                            // Soloist starts from the volume and modes psst had.
+                            self.set_volume(data.playback.volume);
+                        }
+                        SoloistStatus::Failed(why) => {
+                            data.error_alert(format!("Spotify Soloist: {why}"))
+                        }
+                        SoloistStatus::Starting => {}
+                    }
+                    self.soloist_status = Some(status);
+                }
+            }
+            SoloistUpdate::Track(track) => {
+                let item = soloist_playable(&track);
+                let origin = soloist_origin(&track, data);
+                // What psst queued keeps its own, fuller data.
+                let item = data
+                    .queued_entry(item.id())
+                    .map(|queued| queued.item)
+                    .unwrap_or(item);
+                self.has_scrobbled = false;
+                data.start_playback(item, origin, Duration::ZERO);
+                if !self.soloist_playing {
+                    data.pause_playback();
+                }
+                self.update_media_control_playback(&data.playback);
+                self.update_media_control_metadata(&data.playback);
+                if let Some(now_playing) = &data.playback.now_playing {
+                    let now_playing = now_playing.clone();
+                    self.update_lyrics(ctx, data, &now_playing);
+                }
+                self.report_now_playing(&data.playback);
+            }
+            SoloistUpdate::Playing(position) => {
+                self.soloist_playing = true;
+                if data.playback.now_playing.is_some() {
+                    data.resume_playback();
+                    data.progress_playback(position);
+                    self.report_scrobble(&data.playback);
+                    self.update_media_control_playback(&data.playback);
+                }
+            }
+            SoloistUpdate::Paused(position) => {
+                self.soloist_playing = false;
+                if data.playback.now_playing.is_some() {
+                    data.pause_playback();
+                    data.progress_playback(position);
+                    self.update_media_control_playback(&data.playback);
+                }
+            }
+            SoloistUpdate::Stopped => {
+                self.soloist_playing = false;
+                data.stop_playback();
+                self.update_media_control_playback(&data.playback);
+            }
+        }
+    }
+
     fn play(&mut self, items: &Vector<QueueEntry>, position: usize) {
+        if self.soloist_play(items, position) {
+            return;
+        }
         let playback_items = items.iter().map(|queued| PlaybackItem {
             item_id: queued.item.id(),
             norm_level: match queued.origin {
@@ -420,14 +541,30 @@ impl PlaybackController {
     }
 
     fn pause(&mut self) {
+        if self.soloist(SoloistCommand::Pause) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Pause));
     }
 
     fn resume(&mut self) {
+        if self.soloist(SoloistCommand::Resume) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Resume));
     }
 
     fn pause_or_resume(&mut self) {
+        if self.soloist.is_some() {
+            // Soloist has no toggle; the shown state decides.
+            let playing = self.soloist_playing;
+            self.soloist(if playing {
+                SoloistCommand::Pause
+            } else {
+                SoloistCommand::Resume
+            });
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::PauseOrResume));
     }
 
@@ -446,18 +583,30 @@ impl PlaybackController {
     }
 
     fn previous(&mut self) {
+        if self.soloist(SoloistCommand::Previous) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Previous));
     }
 
     fn next(&mut self) {
+        if self.soloist(SoloistCommand::Next) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Next));
     }
 
     fn stop(&mut self) {
+        if self.soloist(SoloistCommand::Pause) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Stop));
     }
 
     fn seek(&mut self, position: Duration) {
+        if self.soloist(SoloistCommand::Seek(position)) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Seek { position }));
     }
 
@@ -478,16 +627,35 @@ impl PlaybackController {
     }
 
     fn set_volume(&mut self, volume: f64) {
+        if self.soloist(SoloistCommand::Volume(volume)) {
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::SetVolume { volume }));
     }
 
     fn add_to_queue(&mut self, item: &PlaybackItem) {
+        if let Some(uri) = item.item_id.to_uri() {
+            if self.soloist(SoloistCommand::AddToQueue(uri)) {
+                return;
+            }
+        }
         self.send(PlayerEvent::Command(PlayerCommand::AddToQueue {
             item: *item,
         }));
     }
 
     fn set_queue_behavior(&mut self, behavior: QueueBehavior) {
+        if self.soloist.is_some() {
+            let (shuffle, repeat) = match behavior {
+                QueueBehavior::Sequential => (false, "off"),
+                QueueBehavior::Random => (true, "off"),
+                QueueBehavior::LoopTrack => (false, "track"),
+                QueueBehavior::LoopAll => (false, "context"),
+            };
+            self.soloist(SoloistCommand::Shuffle(shuffle));
+            self.soloist(SoloistCommand::Repeat(repeat));
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::SetQueueBehavior {
             behavior: match behavior {
                 QueueBehavior::Sequential => psst_core::player::queue::QueueBehavior::Sequential,
@@ -613,6 +781,22 @@ where
                     self.update_media_control_playback(&data.playback);
                     self.update_media_control_metadata(&data.playback);
                 }
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::PLAY_DJ) && self.soloist.is_some() => {
+                // Soloist plays Spotify DJ itself, voice and all.
+                self.dj_next = None;
+                self.soloist(SoloistCommand::Play(DJ_URI.into()));
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::DJ_PICK) && self.soloist.is_some() => {
+                // "Let DJ pick" moves DJ on to its next set.
+                self.soloist(SoloistCommand::Next);
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(SOLOIST_UPDATE) => {
+                let update = cmd.get_unchecked(SOLOIST_UPDATE).clone();
+                self.soloist_update(ctx, data, update);
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_DJ) => {
@@ -780,13 +964,25 @@ where
     ) {
         match event {
             LifeCycle::WidgetAdded => {
-                self.open_audio_output_and_start_threads(
-                    data.session.clone(),
-                    data.config.playback(),
-                    ctx.get_external_handle(),
-                    ctx.widget_id(),
-                    ctx.window(),
-                );
+                match (data.config.soloist_api_key_value(), Config::cache_dir()) {
+                    (Some(key), Some(cache_dir)) => {
+                        log::info!("playing through Spotify Soloist");
+                        self.event_sink = Some(ctx.get_external_handle());
+                        self.soloist = Some(Soloist::start(
+                            key.to_string(),
+                            SoloistDirs::under(&cache_dir),
+                            ctx.get_external_handle(),
+                            ctx.widget_id().into(),
+                        ));
+                    }
+                    _ => self.open_audio_output_and_start_threads(
+                        data.session.clone(),
+                        data.config.playback(),
+                        ctx.get_external_handle(),
+                        ctx.widget_id(),
+                        ctx.window(),
+                    ),
+                }
 
                 // Initialize values loaded from the config.
                 self.set_volume(data.playback.volume);
@@ -839,6 +1035,83 @@ where
 
         child.update(ctx, old_data, data, env);
     }
+}
+
+/// A track or episode Soloist reported, as psst shows it.
+fn soloist_playable(track: &SoloistTrack) -> Playable {
+    use crate::data::{AlbumLink, ArtistLink, Episode, EpisodeId, Image, ShowLink, TrackId};
+    let images: Vector<Image> = track
+        .cover
+        .iter()
+        .map(|url| Image {
+            url: url.as_str().into(),
+            width: Some(640),
+            height: Some(640),
+        })
+        .collect();
+    let id = ItemId::from_uri(&track.uri).unwrap_or_default();
+    if track.is_episode {
+        let (show_id, show_name) = track.album.clone().unwrap_or_default();
+        return Playable::Episode(Arc::new(Episode {
+            id: EpisodeId(id),
+            name: track.name.as_str().into(),
+            show: ShowLink {
+                id: show_id.into(),
+                name: show_name.into(),
+            },
+            images,
+            description: "".into(),
+            languages: Vector::new(),
+            duration: track.duration,
+            release_date: None,
+            release_date_precision: None,
+            resume_point: None,
+        }));
+    }
+    Playable::Track(Arc::new(Track {
+        id: TrackId(id),
+        name: track.name.as_str().into(),
+        album: track.album.as_ref().map(|(id, name)| AlbumLink {
+            id: id.as_str().into(),
+            name: name.as_str().into(),
+            images: images.clone(),
+        }),
+        artists: track
+            .artists
+            .iter()
+            .map(|(id, name)| ArtistLink {
+                id: id.as_str().into(),
+                name: name.as_str().into(),
+            })
+            .collect(),
+        duration: track.duration,
+        disc_number: 0,
+        track_number: 0,
+        explicit: track.explicit,
+        is_local: false,
+        local_path: None,
+        is_playable: Some(true),
+        popularity: None,
+        track_pos: 0,
+        lyrics: None,
+    }))
+}
+
+/// Where Soloist's current item came from: DJ, or what psst queued.
+fn soloist_origin(track: &SoloistTrack, data: &AppState) -> PlaybackOrigin {
+    if track.context_uri.as_deref() == Some(DJ_URI) {
+        return PlaybackOrigin::Dj;
+    }
+    let id = ItemId::from_uri(&track.uri).unwrap_or_default();
+    data.queued_entry(id)
+        .map(|queued| queued.origin)
+        .or_else(|| {
+            data.playback
+                .now_playing
+                .as_ref()
+                .map(|now_playing| now_playing.origin.clone())
+        })
+        .unwrap_or(PlaybackOrigin::Home)
 }
 
 // This uses the current system time to generate a random lowercase string of a given length.
