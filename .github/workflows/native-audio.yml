@@ -1,0 +1,36 @@
+name: Native audio key checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-audio-key-fix]
+  pull_request:
+    branches: [combined]
+
+permissions:
+  contents: read
+
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install audio dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libssl-dev cmake
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test native playback core
+        run: cargo test -p psst-core --features cpal --lib
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native player
+        run: cargo build --release -p psst-gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psst-native-windows
+          path: target/release/psst-gui.exe
+          retention-days: 7

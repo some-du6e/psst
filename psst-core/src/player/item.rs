@@ -58,6 +58,11 @@ impl PlaybackItem {
             }
             _ => {
                 let key = load_audio_key(&path, session, &cache)?;
+                // Keep the queue/UI identity, after requesting the actual file owner's key.
+                let path = MediaPath {
+                    item_id: self.item_id,
+                    ..path
+                };
                 let file = MediaFile::open(path, cdn, cache)?;
                 let (source, norm_data) = file.remote_audio_source(key)?;
                 (file, source, norm_data)
@@ -96,30 +101,35 @@ fn load_media_path_from_track_or_alternative(
 ) -> Result<MediaPath, Error> {
     let track = load_track(item_id, session, cache)?;
     let country = get_country_code(session, cache);
+    select_track_media_path(&track, country.as_deref(), config.bitrate, |alt_id| {
+        load_track(alt_id, session, cache)
+    })
+}
+
+fn select_track_media_path(
+    track: &Track,
+    country: Option<&str>,
+    bitrate: usize,
+    load_alternative: impl FnOnce(ItemId) -> Result<Track, Error>,
+) -> Result<MediaPath, Error> {
     let path = match country {
-        Some(user_country) if track.is_restricted_in_region(&user_country) => {
+        Some(user_country) if track.is_restricted_in_region(user_country) => {
             // The track is regionally restricted and is unavailable.  Let's try to find an
             // alternative track.
             let alt_id = track
-                .find_allowed_alternative(&user_country)
+                .find_allowed_alternative(user_country)
                 .ok_or(Error::MediaFileNotFound)?;
-            let alt_track = load_track(alt_id, session, cache)?;
-            let alt_path = alt_track
-                .to_media_path(config.bitrate)
-                .ok_or(Error::MediaFileNotFound)?;
-            // We've found an alternative track with a fitting audio file.  Let's cheat a
-            // little and pretend we've obtained it from the requested track.
-            // TODO: We should be honest and display the real track information.
-            MediaPath {
-                item_id,
-                ..alt_path
-            }
+            let alt_track = load_alternative(alt_id)?;
+            // The key service needs the ID of the track that owns this file.
+            alt_track
+                .to_media_path(bitrate)
+                .ok_or(Error::MediaFileNotFound)?
         }
         _ => {
             // Either we do not have a country code loaded or the track is available, return
             // it.
             track
-                .to_media_path(config.bitrate)
+                .to_media_path(bitrate)
                 .ok_or(Error::MediaFileNotFound)?
         }
     };
@@ -212,6 +222,11 @@ fn load_audio_key(
     if let Some(cached_key) = cache.get_audio_key(path.item_id, path.file_id) {
         Ok(cached_key)
     } else {
+        log::debug!(
+            "requesting audio key: track={}, file={}",
+            path.item_id.to_base16(),
+            path.file_id.to_base16()
+        );
         let key = session
             .connected()?
             .get_audio_key(path.item_id, path.file_id)?;
@@ -219,5 +234,80 @@ fn load_audio_key(
             log::warn!("failed to save audio key to cache: {err:?}");
         }
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use librespot_protocol::metadata::{
+        audio_file::Format, restriction::Country_restriction, AudioFile, Restriction,
+    };
+
+    fn track(id: u128, file: u8) -> Track {
+        Track {
+            gid: Some(id.to_be_bytes().to_vec()),
+            duration: Some(180_000),
+            file: vec![AudioFile {
+                file_id: Some(vec![file; 20]),
+                format: Some(Format::OGG_VORBIS_320.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn restricted_track() -> Track {
+        Track {
+            restriction: vec![Restriction {
+                country_restriction: Some(Country_restriction::CountriesForbidden("CR".into())),
+                ..Default::default()
+            }],
+            alternative: vec![track(2, 22)],
+            ..track(1, 11)
+        }
+    }
+
+    #[test]
+    fn alternative_key_request_uses_the_file_owners_track_id() {
+        let path = select_track_media_path(&restricted_track(), Some("CR"), 320, |id| {
+            assert_eq!(id, ItemId::new(2, ItemIdType::Track));
+            Ok(track(2, 22))
+        })
+        .unwrap();
+
+        assert_eq!(path.item_id, ItemId::new(2, ItemIdType::Track));
+        assert_eq!(path.file_id, FileId([22; 20]));
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let request = crate::session::audio_key::AudioKeyDispatcher::new().enqueue_request(
+            path.item_id,
+            path.file_id,
+            tx,
+        );
+        assert_eq!(&request.payload[..20], &[22; 20]);
+        assert_eq!(&request.payload[20..36], &2_u128.to_be_bytes());
+    }
+
+    #[test]
+    fn available_track_keeps_its_own_file_without_loading_an_alternative() {
+        let path = select_track_media_path(&restricted_track(), Some("US"), 320, |_| {
+            panic!("available track must not load an alternative")
+        })
+        .unwrap();
+
+        assert_eq!(path.item_id, ItemId::new(1, ItemIdType::Track));
+        assert_eq!(path.file_id, FileId([11; 20]));
+    }
+
+    #[test]
+    fn restricted_track_without_an_alternative_still_fails() {
+        let mut track = restricted_track();
+        track.alternative.clear();
+        let result = select_track_media_path(&track, Some("CR"), 320, |_| {
+            panic!("there is no alternative to load")
+        });
+
+        assert!(matches!(result, Err(Error::MediaFileNotFound)));
     }
 }

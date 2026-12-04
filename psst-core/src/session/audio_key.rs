@@ -49,13 +49,19 @@ impl AudioKeyDispatcher {
 
     pub fn handle_aes_key(&mut self, msg: ShannonMsg) {
         let mut payload = Cursor::new(msg.payload);
-        let seq = payload.read_u32::<BE>().unwrap();
+        let Ok(seq) = payload.read_u32::<BE>() else {
+            log::warn!("audio key response has no sequence number");
+            return;
+        };
 
         if let Some(tx) = self.pending.remove(&seq) {
             let mut key = [0_u8; 16];
-            payload.read_exact(&mut key).unwrap();
+            let result = payload
+                .read_exact(&mut key)
+                .map(|()| AudioKey(key))
+                .map_err(|_| Error::UnexpectedResponse);
 
-            if tx.send(Ok(AudioKey(key))).is_err() {
+            if tx.send(result).is_err() {
                 log::warn!("missing receiver for audio key, seq: {seq}");
             }
         } else {
@@ -65,15 +71,86 @@ impl AudioKeyDispatcher {
 
     pub fn handle_aes_key_error(&mut self, msg: ShannonMsg) {
         let mut payload = Cursor::new(msg.payload);
-        let seq = payload.read_u32::<BE>().unwrap();
+        let Ok(seq) = payload.read_u32::<BE>() else {
+            log::warn!("audio key refusal has no sequence number");
+            return;
+        };
 
         if let Some(tx) = self.pending.remove(&seq) {
-            log::error!("audio key error");
-            if tx.send(Err(Error::AudioKeyRejected)).is_err() {
+            let err = match payload.read_u16::<BE>() {
+                Ok(code) => {
+                    log::error!("audio key refused: code={code}, seq={seq}");
+                    Error::AudioKeyRejected { code }
+                }
+                Err(_) => Error::UnexpectedResponse,
+            };
+            if tx.send(Err(err)).is_err() {
                 log::warn!("missing receiver for audio key error, seq: {seq}");
             }
         } else {
             log::warn!("received unknown audio key, seq: {seq}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item_id::ItemIdType;
+    use crossbeam_channel::unbounded;
+
+    #[test]
+    fn refusal_preserves_the_server_code_and_completes_only_its_request() {
+        let mut dispatcher = AudioKeyDispatcher::new();
+        let (first_tx, first_rx) = unbounded();
+        let (second_tx, second_rx) = unbounded();
+        let track = ItemId::new(1, ItemIdType::Track);
+        let file = FileId([2; 20]);
+        let first = dispatcher.enqueue_request(track, file, first_tx);
+        let second = dispatcher.enqueue_request(track, file, second_tx);
+
+        for (request, code, receiver) in [(second, 2_u16, second_rx), (first, 1, first_rx)] {
+            let mut response = request.payload[36..40].to_vec();
+            response.extend(code.to_be_bytes());
+            dispatcher.handle_aes_key_error(ShannonMsg::new(ShannonMsg::AES_KEY_ERROR, response));
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                Err(Error::AudioKeyRejected { code: received }) if received == code
+            ));
+        }
+        assert!(dispatcher.pending.is_empty());
+    }
+
+    #[test]
+    fn truncated_responses_fail_the_request_without_panicking() {
+        for cmd in [ShannonMsg::AES_KEY, ShannonMsg::AES_KEY_ERROR] {
+            let mut dispatcher = AudioKeyDispatcher::new();
+            let (tx, rx) = unbounded();
+            let request =
+                dispatcher.enqueue_request(ItemId::new(1, ItemIdType::Track), FileId([2; 20]), tx);
+            let response = ShannonMsg::new(cmd, request.payload[36..40].to_vec());
+            if cmd == ShannonMsg::AES_KEY {
+                dispatcher.handle_aes_key(response);
+            } else {
+                dispatcher.handle_aes_key_error(response);
+            }
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Err(Error::UnexpectedResponse)
+            ));
+            assert!(dispatcher.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn valid_key_response_is_delivered_unchanged() {
+        let mut dispatcher = AudioKeyDispatcher::new();
+        let (tx, rx) = unbounded();
+        let request =
+            dispatcher.enqueue_request(ItemId::new(1, ItemIdType::Track), FileId([2; 20]), tx);
+        let mut response = request.payload[36..40].to_vec();
+        response.extend([3; 16]);
+        dispatcher.handle_aes_key(ShannonMsg::new(ShannonMsg::AES_KEY, response));
+        assert_eq!(rx.try_recv().unwrap().unwrap().0, [3; 16]);
     }
 }
