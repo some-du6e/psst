@@ -46,7 +46,7 @@ pub const HOME: Query = Query::new(
 );
 pub const HOME_SECTION: Query = Query::new(
     "homeSection",
-    "eb3fba2d388cf4fc4d696b1757a58584e9538a3b515ea742e9cc9465807340be",
+    "e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a5910991ec898c0",
 );
 pub const FETCH_PLAYLIST: Query = Query::new(
     "fetchPlaylist",
