@@ -151,6 +151,7 @@ async fn bearer_license(
                 "insufficient_scope"
             }
             Ok("Invalid access token" | "invalid_token") => "invalid_token",
+            Ok("RBAC: access denied") => "access_policy_denied",
             Ok("{}") => "empty_json_object",
             _ => "unrecognized",
         };
@@ -248,6 +249,42 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let session = reference::session::Session::new(reference_config, None);
     println!("reference probe: connecting using original backend authentication");
     tokio::time::timeout(Duration::from_secs(30), session.connect(credentials, false)).await??;
+    println!("reference probe: requesting ordinary AP audio key using original backend");
+    match session
+        .audio_key()
+        .request(
+            reference::SpotifyId {
+                id: path.item_id.id,
+            },
+            reference::FileId(path.file_id.0),
+        )
+        .await
+    {
+        Ok(key) => {
+            let cdn = Cdn::new(native.clone(), None)?;
+            let url = cdn.resolve_audio_file_url(path.file_id)?;
+            let (_, mut data) = cdn.fetch_file_range(&url.url, 0, 4096)?;
+            let mut encrypted = Vec::new();
+            data.by_ref().take(4096).read_to_end(&mut encrypted)?;
+            let mut decrypted = RemoteAudioDecrypt::new(
+                RemoteAudioKey::Aes(psst_core::audio::decrypt::AudioKey(key.0)),
+                Cursor::new(encrypted),
+            );
+            decrypted.seek(SeekFrom::Start(167))?;
+            let mut magic = [0; 4];
+            decrypted.read_exact(&mut magic)?;
+            if &magic != b"OggS" {
+                return Err("original AP key did not decrypt an Ogg header".into());
+            }
+            println!(
+                "reference probe: original AP key decrypted audio header; no audio device opened"
+            );
+            session.shutdown();
+            native.shutdown();
+            return Ok(());
+        }
+        Err(_) => println!("reference probe: original backend ordinary AP audio key failed"),
+    }
     println!("reference probe: authenticated; requesting file license version {version}");
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
