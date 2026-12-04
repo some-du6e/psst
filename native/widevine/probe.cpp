@@ -220,17 +220,17 @@ namespace ff {
   F(av_freep)                                                                  \
   F(avio_context_free)                                                         \
   F(avformat_open_input)                                                       \
-  F(avformat_close_input) F(av_read_frame) F(av_packet_alloc)                  \
-      F(av_packet_unref) F(av_packet_free) F(av_packet_get_side_data)          \
-          F(av_packet_make_writable) F(avcodec_find_decoder)                   \
-              F(avcodec_alloc_context3) F(avcodec_parameters_to_context)       \
-                  F(avcodec_open2) F(avcodec_send_packet)                      \
-                      F(avcodec_receive_frame) F(av_frame_alloc)               \
-                          F(av_frame_unref) F(av_frame_free)                   \
-                              F(avcodec_free_context)                          \
-                                  F(av_encryption_info_get_side_data)          \
-                                      F(av_encryption_info_free)               \
-                                          F(av_log_set_level)
+  F(avformat_close_input)                                                      \
+  F(av_read_frame) F(av_packet_alloc) F(av_packet_unref) F(av_packet_free)     \
+      F(av_packet_get_side_data) F(av_packet_make_writable)                    \
+          F(avcodec_find_decoder) F(avcodec_alloc_context3)                    \
+              F(avcodec_parameters_to_context) F(avcodec_open2)                \
+                  F(avcodec_send_packet) F(avcodec_receive_frame)              \
+                      F(av_frame_alloc) F(av_frame_unref) F(av_frame_free)     \
+                          F(avcodec_free_context)                              \
+                              F(av_encryption_info_get_side_data)              \
+                                  F(av_encryption_info_free)                   \
+                                      F(av_log_set_level)
 #define FF_DECLARE(name) decltype(&::name) name = nullptr;
 FF_API_LIST(FF_DECLARE)
 #undef FF_DECLARE
@@ -389,6 +389,20 @@ int InspectSample(const wchar_t *path) {
 
 void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
                   bool emit_pcm) {
+  wchar_t capture_path[32768];
+  DWORD capture_length = GetEnvironmentVariableW(L"PSST_ENCRYPTED_SAMPLE_PATH",
+                                                 capture_path, 32768);
+  if (capture_length) {
+    if (capture_length >= 32768 ||
+        !std::filesystem::path(capture_path).is_absolute())
+      throw std::runtime_error("invalid encrypted diagnostic sample path");
+    std::ofstream capture(std::filesystem::path(capture_path),
+                          std::ios::binary);
+    if (!capture.write(reinterpret_cast<const char *>(bytes.data()),
+                       bytes.size()))
+      throw std::runtime_error("encrypted diagnostic sample capture failed");
+    fprintf(stderr, "native MP4: saved bounded encrypted diagnostic input\n");
+  }
   ff::Load();
   MediaInput input(bytes);
   OpenMedia(input);
@@ -474,8 +488,13 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
       if (protected_bytes)
         ++decrypted;
     }
-    if (ff::avcodec_send_packet(input.decoder, input.packet) < 0)
+    if (ff::avcodec_send_packet(input.decoder, input.packet) < 0) {
+      fprintf(stderr,
+              "native MP4: AAC rejection at packet=%u encrypted_packets=%u "
+              "decoded_samples=%u encryption_side_data=%zu\n",
+              packets, decrypted, samples, size);
       throw std::runtime_error("decrypted AAC packet rejected by decoder");
+    }
     ff::av_packet_unref(input.packet);
     while (ff::avcodec_receive_frame(input.decoder, input.frame) == 0) {
       samples += input.frame->nb_samples;
