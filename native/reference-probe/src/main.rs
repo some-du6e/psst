@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use http_body_util::BodyExt;
 use librespot_core_reference as reference;
 use librespot_protocol::metadata::Track;
 use protobuf::Enum;
@@ -24,12 +25,80 @@ struct Config {
     credentials: Credentials,
 }
 
+async fn bearer_license(
+    session: &reference::session::Session,
+    endpoint: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let token = session.login5().auth_token().await?;
+    let base = session.spclient().base_url().await?;
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("{base}{endpoint}"))
+        .header(
+            http::header::AUTHORIZATION,
+            format!("{} {}", token.token_type, token.access_token),
+        )
+        .header(http::header::CONTENT_TYPE, "application/x-protobuf")
+        .header(http::header::CONTENT_LENGTH, body.len())
+        .header(http::header::ACCEPT, "*/*")
+        .body(bytes::Bytes::copy_from_slice(body))?;
+    let mut response = session.http_client().request_fut(request)?.await?;
+    let status = response.status();
+    let auth_error = response
+        .headers()
+        .get(http::header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            if value.contains("insufficient_scope") {
+                "insufficient_scope"
+            } else if value.contains("invalid_token") {
+                "invalid_token"
+            } else {
+                "not specified"
+            }
+        })
+        .unwrap_or("not specified");
+    println!("reference probe: bearer-only response HTTP {status}, auth_error={auth_error}");
+    let mut license = Vec::new();
+    while let Some(frame) = response.body_mut().frame().await {
+        let frame = frame?;
+        if let Some(data) = frame.data_ref() {
+            if license.len() + data.len() > 65536 {
+                return Err("license response exceeds bound".into());
+            }
+            license.extend(data);
+        }
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "bearer-only license request rejected: HTTP {status}, response bytes={}",
+            license.len()
+        )
+        .into());
+    }
+    Ok(license)
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
-    let v2_compat = args.get(3).and_then(|arg| arg.to_str()) == Some("--v2-compat");
-    if args.len() != 3 && !(args.len() == 4 && v2_compat) {
-        return Err("expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat]".into());
+    if args.len() < 3
+        || args.len() > 5
+        || args
+            .iter()
+            .skip(3)
+            .any(|arg| !matches!(arg.to_str(), Some("--v2-compat" | "--bearer-only")))
+    {
+        return Err("expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only]".into());
     }
+    let v2_compat = args
+        .iter()
+        .skip(3)
+        .any(|arg| arg.to_str() == Some("--v2-compat"));
+    let bearer_only = args
+        .iter()
+        .skip(3)
+        .any(|arg| arg.to_str() == Some("--bearer-only"));
     let config: Config = serde_json::from_reader(File::open(&args[1])?)?;
     let id = args[2]
         .to_str()
@@ -86,11 +155,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let endpoint = format!("/playplay/v1/key/{}", path.file_id.to_base16());
     let spclient = session.spclient();
-    let response = tokio::time::timeout(
-        Duration::from_secs(30),
-        spclient.request(&http::Method::POST, &endpoint, Some(headers), Some(&body)),
-    )
-    .await?;
+    let response: Result<Vec<u8>, Box<dyn std::error::Error>> = if bearer_only {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            bearer_license(&session, &endpoint, &body),
+        )
+        .await?
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            spclient.request(&http::Method::POST, &endpoint, Some(headers), Some(&body)),
+        )
+        .await?
+        .map(|bytes| bytes.to_vec())
+        .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
+    };
     println!(
         "reference probe: account_tier={}, catalogue={}",
         session
