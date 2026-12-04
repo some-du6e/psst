@@ -169,7 +169,7 @@ async fn bearer_license(
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
     if args.len() < 3
-        || args.len() > 8
+        || args.len() > 9
         || args.iter().skip(3).any(|arg| {
             !matches!(
                 arg.to_str(),
@@ -179,6 +179,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         | "--webapi-token"
                         | "--widevine-certificate"
                         | "--widevine-license"
+                        | "--audible"
                 )
             )
         })
@@ -204,6 +205,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .skip(3)
         .any(|arg| arg.to_str() == Some("--widevine-license"));
+    let audible = args
+        .iter()
+        .skip(3)
+        .any(|arg| arg.to_str() == Some("--audible"));
+    if audible && !widevine_license {
+        return Err("--audible requires --widevine-license".into());
+    }
     if widevine_license && (widevine_certificate || v2_compat || use_webapi) {
         return Err(
             "native Widevine license mode uses login5 and cannot combine other protocol modes"
@@ -300,7 +308,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let session = reference::session::Session::new(Default::default(), None);
         tokio::time::timeout(Duration::from_secs(30), session.connect(credentials, false))
             .await??;
-        let result = widevine::run(&session, &track).await;
+        let result = widevine::run(&session, &track, audible).await;
         session.shutdown();
         native.shutdown();
         return result;

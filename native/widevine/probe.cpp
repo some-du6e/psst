@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -36,9 +37,9 @@ std::vector<uint8_t> ReadFrame(uint32_t bound = kBound) {
   return data;
 }
 
-void WriteFrame(const std::vector<uint8_t> &data) {
+void WriteFrame(const std::vector<uint8_t> &data, uint32_t bound = kBound) {
   auto length = static_cast<uint32_t>(data.size());
-  if (!length || length > kBound || fwrite(&length, 4, 1, stdout) != 1 ||
+  if (!length || length > bound || fwrite(&length, 4, 1, stdout) != 1 ||
       fwrite(data.data(), 1, length, stdout) != length || fflush(stdout))
     throw std::runtime_error("output frame failed");
 }
@@ -214,18 +215,19 @@ namespace ff {
 #define FF_API_LIST(F)                                                         \
   F(avformat_alloc_context)                                                    \
   F(avio_alloc_context)                                                        \
-  F(av_malloc) F(av_freep) F(avio_context_free) F(avformat_open_input)         \
-      F(avformat_close_input) F(av_read_frame) F(av_packet_alloc)              \
-          F(av_packet_unref) F(av_packet_free) F(av_packet_get_side_data)      \
-              F(av_packet_make_writable) F(avcodec_find_decoder)               \
-                  F(avcodec_alloc_context3) F(avcodec_parameters_to_context)   \
-                      F(avcodec_open2) F(avcodec_send_packet)                  \
-                          F(avcodec_receive_frame) F(av_frame_alloc)           \
-                              F(av_frame_unref) F(av_frame_free)               \
-                                  F(avcodec_free_context)                      \
-                                      F(av_encryption_info_get_side_data)      \
-                                          F(av_encryption_info_free)           \
-                                              F(av_log_set_level)
+  F(av_malloc)                                                                 \
+  F(av_freep)                                                                  \
+  F(avio_context_free) F(avformat_open_input) F(avformat_close_input)          \
+      F(av_read_frame) F(av_packet_alloc) F(av_packet_unref) F(av_packet_free) \
+          F(av_packet_get_side_data) F(av_packet_make_writable)                \
+              F(avcodec_find_decoder) F(avcodec_alloc_context3)                \
+                  F(avcodec_parameters_to_context) F(avcodec_open2)            \
+                      F(avcodec_send_packet) F(avcodec_receive_frame)          \
+                          F(av_frame_alloc) F(av_frame_unref) F(av_frame_free) \
+                              F(avcodec_free_context)                          \
+                                  F(av_encryption_info_get_side_data)          \
+                                      F(av_encryption_info_free)               \
+                                          F(av_log_set_level)
 #define FF_DECLARE(name) decltype(&::name) name = nullptr;
 FF_API_LIST(FF_DECLARE)
 #undef FF_DECLARE
@@ -327,7 +329,8 @@ struct MediaInput {
   }
 };
 
-void DecodeSample(Host &host, const std::vector<uint8_t> &bytes) {
+void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
+                  bool emit_pcm) {
   ff::Load();
   MediaInput input(bytes);
   auto *buffer = static_cast<uint8_t *>(ff::av_malloc(32768));
@@ -366,13 +369,19 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes) {
   if (!input.packet || !input.frame)
     throw std::runtime_error("audio packet allocation failed");
   uint32_t decrypted = 0, samples = 0, rate = 0, channels = 0;
+  unsigned packets = 0, audio_packets = 0;
+  int read_result = 0;
+  std::vector<float> pcm;
   for (unsigned count = 0; count < 256 && samples < 96000; ++count) {
-    if (ff::av_read_frame(input.format, input.packet) < 0)
+    read_result = ff::av_read_frame(input.format, input.packet);
+    if (read_result < 0)
       break;
+    ++packets;
     if (input.packet->stream_index != stream) {
       ff::av_packet_unref(input.packet);
       continue;
     }
+    ++audio_packets;
     size_t size = 0;
     const uint8_t *side = ff::av_packet_get_side_data(
         input.packet, AV_PKT_DATA_ENCRYPTION_INFO, &size);
@@ -421,9 +430,36 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes) {
       samples += input.frame->nb_samples;
       rate = input.frame->sample_rate;
       channels = input.frame->ch_layout.nb_channels;
+      if (emit_pcm) {
+        if (channels < 1 || channels > 8 || input.frame->nb_samples < 0 ||
+            pcm.size() +
+                    static_cast<size_t>(input.frame->nb_samples) * channels >
+                1024 * 1024)
+          throw std::runtime_error("decoded PCM exceeds sample bound");
+        if (input.frame->format != AV_SAMPLE_FMT_FLTP &&
+            input.frame->format != AV_SAMPLE_FMT_FLT)
+          throw std::runtime_error("unsupported decoded PCM format");
+        for (int sample = 0; sample < input.frame->nb_samples; ++sample)
+          for (unsigned channel = 0; channel < channels; ++channel) {
+            const auto *data = reinterpret_cast<const float *>(
+                input.frame->extended_data
+                    [input.frame->format == AV_SAMPLE_FMT_FLTP ? channel : 0]);
+            float value = data[input.frame->format == AV_SAMPLE_FMT_FLTP
+                                   ? sample
+                                   : sample * channels + channel];
+            if (!std::isfinite(value))
+              throw std::runtime_error("decoded PCM is not finite");
+            pcm.push_back(value);
+          }
+      }
       ff::av_frame_unref(input.frame);
     }
   }
+  fprintf(stderr,
+          "native MP4: streams=%u packets=%u audio_packets=%u "
+          "encrypted_packets=%u decoded_samples=%u read_result=%d\n",
+          input.format->nb_streams, packets, audio_packets, decrypted, samples,
+          read_result);
   if (!decrypted || !samples || !rate || !channels)
     throw std::runtime_error("no decrypted audio samples decoded");
   fprintf(stderr,
@@ -434,10 +470,16 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes) {
   uint32_t values[] = {decrypted, samples, rate, channels};
   memcpy(stats.data(), values, sizeof(values));
   WriteFrame(stats);
+  if (emit_pcm) {
+    std::vector<uint8_t> bytes(pcm.size() * sizeof(float));
+    memcpy(bytes.data(), pcm.data(), bytes.size());
+    WriteFrame(bytes, 4 * 1024 * 1024);
+  }
 }
 
 int wmain(int argc, wchar_t **argv) {
-  if (argc != 2 && (argc != 3 || wcscmp(argv[2], L"--decode-sample") != 0)) {
+  if (argc != 2 && (argc != 3 || (wcscmp(argv[2], L"--decode-sample") != 0 &&
+                                  wcscmp(argv[2], L"--decode-pcm") != 0))) {
     fprintf(stderr, "expected absolute CDM DLL path\n");
     return 2;
   }
@@ -501,7 +543,8 @@ int wmain(int argc, wchar_t **argv) {
               host.usable_keys);
       WriteFrame(std::vector<uint8_t>{1});
       if (argc == 3)
-        DecodeSample(host, ReadFrame(4 * 1024 * 1024));
+        DecodeSample(host, ReadFrame(16 * 1024 * 1024),
+                     wcscmp(argv[2], L"--decode-pcm") == 0);
       result = 0;
     } catch (const std::exception &e) {
       fprintf(stderr, "native CDM failed: %s\n", e.what());

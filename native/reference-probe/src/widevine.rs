@@ -144,14 +144,119 @@ async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Re
     Ok(())
 }
 
-async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+async fn read_bounded_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    bound: usize,
+) -> Result<Vec<u8>> {
     let length = reader.read_u32_le().await? as usize;
-    if length == 0 || length > 65536 {
+    if length == 0 || length > bound {
         return Err("CDM output frame exceeds bound".into());
     }
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).await?;
     Ok(bytes)
+}
+
+async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    read_bounded_frame(reader, 65536).await
+}
+
+async fn play_sample(bytes: Vec<u8>, samples: u32, rate: u32, channels: u32) -> Result<()> {
+    use psst_core::audio::{
+        output::{cpal::CpalOutput, AudioOutput, AudioSink},
+        resample::ResamplingQuality,
+        source::{AudioSource, ResampledSource},
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Pcm {
+        data: Vec<f32>,
+        position: usize,
+        channels: usize,
+        output_channels: usize,
+        rate: u32,
+        consumed: Arc<AtomicUsize>,
+    }
+    impl AudioSource for Pcm {
+        fn channel_count(&self) -> usize {
+            self.output_channels
+        }
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn write(&mut self, output: &mut [f32]) -> usize {
+            let frames = ((self.data.len() - self.position) / self.channels)
+                .min(output.len() / self.output_channels);
+            for frame in 0..frames {
+                let source = &self.data[self.position..self.position + self.channels];
+                for channel in 0..self.output_channels {
+                    output[frame * self.output_channels + channel] =
+                        if self.output_channels == 1 && self.channels > 1 {
+                            (source[0] + source[1]) * 0.5
+                        } else {
+                            source
+                                .get(channel)
+                                .copied()
+                                .unwrap_or(if self.channels == 1 { source[0] } else { 0.0 })
+                        };
+                }
+                self.position += self.channels;
+            }
+            self.consumed.store(self.position, Ordering::Relaxed);
+            frames * self.output_channels
+        }
+    }
+    if !(8000..=384000).contains(&rate)
+        || !(1..=8).contains(&channels)
+        || bytes.len() != samples as usize * channels as usize * 4
+    {
+        return Err("decoded PCM dimensions are invalid".into());
+    }
+    let data: Vec<_> = bytes
+        .chunks_exact(4)
+        .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+        .collect();
+    if !data.iter().all(|value| value.is_finite()) {
+        return Err("decoded PCM contains non-finite samples".into());
+    }
+    let peak = data
+        .iter()
+        .fold(0.0f32, |peak, value| peak.max(value.abs()));
+    let total = data.len();
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let output = CpalOutput::open()?;
+    let sink = output.sink();
+    if sink.channel_count() == 0 || sink.channel_count() > 8 {
+        return Err("unsupported output channel count".into());
+    }
+    let source = Pcm {
+        data,
+        position: 0,
+        channels: channels as usize,
+        output_channels: sink.channel_count(),
+        rate,
+        consumed: consumed.clone(),
+    };
+    sink.set_volume(0.15);
+    sink.play(ResampledSource::new(
+        source,
+        sink.sample_rate(),
+        ResamplingQuality::SincFastest,
+    ));
+    sink.resume();
+    println!(
+        "native Widevine probe: playing decoded sample through psst Windows output, peak={peak:.5}"
+    );
+    tokio::time::sleep(Duration::from_secs_f64(samples as f64 / rate as f64 + 0.5)).await;
+    sink.stop();
+    sink.close();
+    if consumed.load(Ordering::Relaxed) != total {
+        return Err("Windows output did not consume the complete sample".into());
+    }
+    println!("native Widevine probe: Windows output consumed all {total} decoded PCM values");
+    Ok(())
 }
 
 fn metadata_files<'a>(
@@ -423,7 +528,7 @@ async fn media_sample(session: &Session, selected: &TrackInit) -> Result<Vec<u8>
     if !uri.starts_with("https://") {
         return Err("MP4 CDN URL is not HTTPS".into());
     }
-    const LIMIT: usize = 2 * 1024 * 1024;
+    const LIMIT: usize = 16 * 1024 * 1024;
     let request = http::Request::builder()
         .uri(uri)
         .header(http::header::RANGE, format!("bytes=0-{}", LIMIT - 1))
@@ -520,7 +625,7 @@ mod tests {
     }
 }
 
-pub async fn run(session: &Session, track: &Track) -> Result<()> {
+pub async fn run(session: &Session, track: &Track, audible: bool) -> Result<()> {
     let module = env::var_os("PSST_WIDEVINE_CDM").ok_or("PSST_WIDEVINE_CDM is not set")?;
     let module = PathBuf::from(module);
     if !module.is_absolute() || !module.is_file() {
@@ -584,7 +689,11 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
     let mut command = tokio::process::Command::new(helper);
     command
         .arg(module)
-        .arg("--decode-sample")
+        .arg(if audible {
+            "--decode-pcm"
+        } else {
+            "--decode-sample"
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -622,6 +731,10 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
             return Err("native sample decode reported no usable audio".into());
         }
         println!("native Widevine probe: decrypted_packets={} decoded_samples={} sample_rate={} channels={}; no audio device opened", values[0], values[1], values[2], values[3]);
+        if audible {
+            let pcm = read_bounded_frame(&mut output, 4 * 1024 * 1024).await?;
+            play_sample(pcm, values[1], values[2], values[3]).await?;
+        }
         Ok(())
     };
     tokio::time::timeout(Duration::from_secs(55), exchange).await??;
@@ -630,6 +743,6 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
     if !exit.success() {
         return Err("native CDM host exited unsuccessfully".into());
     }
-    println!("native Widevine probe: real track samples decrypted by installed CDM and decoded as AAC; audible playback untested");
+    println!("native Widevine probe: real track samples decrypted by installed CDM and decoded as AAC; Windows output tested={audible}");
     Ok(())
 }
