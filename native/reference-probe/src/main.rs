@@ -146,8 +146,16 @@ async fn bearer_license(
         }
     }
     if !status.is_success() {
+        let reason = match std::str::from_utf8(&license).map(str::trim) {
+            Ok("Insufficient scopes" | "Insufficient scope" | "insufficient_scope") => {
+                "insufficient_scope"
+            }
+            Ok("Invalid access token" | "invalid_token") => "invalid_token",
+            Ok("{}") => "empty_json_object",
+            _ => "unrecognized",
+        };
         return Err(format!(
-            "bearer-only license request rejected: HTTP {status}, response bytes={}",
+            "bearer-only license request rejected: HTTP {status}, reason={reason}, response bytes={}",
             license.len()
         )
         .into());
@@ -251,6 +259,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         http::HeaderValue::from_static("application/x-protobuf"),
     );
     let endpoint = format!("/playplay/v1/key/{}", path.file_id.to_base16());
+    println!("reference probe: license endpoint {endpoint}");
     let spclient = session.spclient();
     let response: Result<Vec<u8>, Box<dyn std::error::Error>> = if bearer_only {
         tokio::time::timeout(
