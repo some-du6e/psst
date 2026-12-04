@@ -84,6 +84,60 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>> {
+    let id = psst_core::item_id::ItemId::from_raw(
+        track.gid.as_deref().ok_or("track ID is missing")?,
+        psst_core::item_id::ItemIdType::Track,
+    )
+    .ok_or("invalid track ID")?;
+    let endpoint = format!("/metadata/4/track/{}", id.to_base16());
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json"),
+    );
+    headers.insert("app-platform", http::HeaderValue::from_static("WebPlayer"));
+    println!("native Widevine probe: requesting version 4 metadata with MP4 format support");
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        session
+            .spclient()
+            .request(&http::Method::GET, &endpoint, Some(headers), None),
+    )
+    .await??;
+    if response.len() > 1024 * 1024 {
+        return Err("modern metadata exceeds bound".into());
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&response)?;
+    let files = metadata["file"]
+        .as_array()
+        .ok_or("version 4 metadata has no files")?;
+    let formats: Vec<_> = files
+        .iter()
+        .filter_map(|file| file["format"].as_str())
+        .collect();
+    println!("native Widevine probe: version 4 metadata formats={formats:?}");
+    for file in files {
+        let format = file["format"].as_str().unwrap_or_default();
+        if !format.starts_with("MP4_") && !format.starts_with("AAC_") {
+            continue;
+        }
+        let id = file["file_id"]
+            .as_str()
+            .ok_or("modern metadata file ID is missing")?;
+        if id.len() != 40 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("modern metadata file ID is not hexadecimal".into());
+        }
+        if let Some(pssh) =
+            tokio::time::timeout(Duration::from_secs(20), seektable(session, id)).await??
+        {
+            println!("native Widevine probe: real track PSSH found through version 4 metadata, format={format}, bytes={}", pssh.len());
+            return Ok(Some(pssh));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn run(session: &Session, track: &Track) -> Result<()> {
     let module = env::var_os("PSST_WIDEVINE_CDM").ok_or("PSST_WIDEVINE_CDM is not set")?;
     let module = PathBuf::from(module);
@@ -124,7 +178,12 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
             break;
         }
     }
-    let pssh = pssh.ok_or("track metadata contains no usable Widevine PSSH")?;
+    let pssh = match pssh {
+        Some(pssh) => pssh,
+        None => modern_pssh(session, track)
+            .await?
+            .ok_or("track metadata contains no usable Widevine PSSH")?,
+    };
     let certificate = license(session, &[8, 4]).await?;
     let helper = env::current_exe()?
         .parent()
