@@ -219,13 +219,14 @@ namespace ff {
   F(av_malloc)                                                                 \
   F(av_freep)                                                                  \
   F(avio_context_free)                                                         \
-  F(avformat_open_input) F(avformat_close_input) F(av_read_frame)              \
-      F(av_packet_alloc) F(av_packet_unref) F(av_packet_free)                  \
-          F(av_packet_get_side_data) F(av_packet_make_writable)                \
-              F(avcodec_find_decoder) F(avcodec_alloc_context3)                \
-                  F(avcodec_parameters_to_context) F(avcodec_open2)            \
-                      F(avcodec_send_packet) F(avcodec_receive_frame)          \
-                          F(av_frame_alloc) F(av_frame_unref) F(av_frame_free) \
+  F(avformat_open_input)                                                       \
+  F(avformat_close_input) F(av_read_frame) F(av_packet_alloc)                  \
+      F(av_packet_unref) F(av_packet_free) F(av_packet_get_side_data)          \
+          F(av_packet_make_writable) F(avcodec_find_decoder)                   \
+              F(avcodec_alloc_context3) F(avcodec_parameters_to_context)       \
+                  F(avcodec_open2) F(avcodec_send_packet)                      \
+                      F(avcodec_receive_frame) F(av_frame_alloc)               \
+                          F(av_frame_unref) F(av_frame_free)                   \
                               F(avcodec_free_context)                          \
                                   F(av_encryption_info_get_side_data)          \
                                       F(av_encryption_info_free)               \
@@ -411,10 +412,12 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
   if (!input.packet || !input.frame)
     throw std::runtime_error("audio packet allocation failed");
   uint32_t decrypted = 0, samples = 0, rate = 0, channels = 0;
+  uint32_t verified_samples = 0;
   unsigned packets = 0, audio_packets = 0;
   int read_result = 0;
   std::vector<float> pcm;
-  for (unsigned count = 0; count < 256 && samples < 96000; ++count) {
+  // A CENC stream may begin with clear samples before protected fragments.
+  for (unsigned count = 0; count < 32768 && verified_samples < 96000; ++count) {
     read_result = ff::av_read_frame(input.format, input.packet);
     if (read_result < 0)
       break;
@@ -437,9 +440,14 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
           input.packet->size > static_cast<int>(kBound))
         throw std::runtime_error("unsupported CENC sample metadata");
       std::vector<cdm::SubsampleEntry> subsamples;
-      for (uint32_t i = 0; i < info->subsample_count; ++i)
+      uint64_t protected_bytes = info->subsample_count ? 0 : input.packet->size;
+      for (uint32_t i = 0; i < info->subsample_count; ++i) {
         subsamples.push_back({info->subsamples[i].bytes_of_clear_data,
                               info->subsamples[i].bytes_of_protected_data});
+        protected_bytes += info->subsamples[i].bytes_of_protected_data;
+      }
+      if (protected_bytes > static_cast<uint64_t>(input.packet->size))
+        throw std::runtime_error("CENC protected bytes exceed packet size");
       cdm::InputBuffer_2 encrypted{};
       encrypted.data = input.packet->data;
       encrypted.data_size = input.packet->size;
@@ -463,7 +471,8 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
       if (ff::av_packet_make_writable(input.packet) < 0)
         throw std::runtime_error("packet allocation failed");
       memcpy(input.packet->data, block.buffer->Data(), block.buffer->Size());
-      ++decrypted;
+      if (protected_bytes)
+        ++decrypted;
     }
     if (ff::avcodec_send_packet(input.decoder, input.packet) < 0)
       throw std::runtime_error("decrypted AAC packet rejected by decoder");
@@ -472,7 +481,9 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
       samples += input.frame->nb_samples;
       rate = input.frame->sample_rate;
       channels = input.frame->ch_layout.nb_channels;
-      if (emit_pcm) {
+      if (decrypted)
+        verified_samples += input.frame->nb_samples;
+      if (emit_pcm && decrypted) {
         if (channels < 1 || channels > 8 || input.frame->nb_samples < 0 ||
             pcm.size() +
                     static_cast<size_t>(input.frame->nb_samples) * channels >
@@ -502,14 +513,14 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
           "encrypted_packets=%u decoded_samples=%u read_result=%d\n",
           input.format->nb_streams, packets, audio_packets, decrypted, samples,
           read_result);
-  if (!decrypted || !samples || !rate || !channels)
+  if (!decrypted || !verified_samples || !rate || !channels)
     throw std::runtime_error("no decrypted audio samples decoded");
   fprintf(stderr,
           "native CDM: decrypted_packets=%u decoded_samples=%u sample_rate=%u "
           "channels=%u; no audio device opened\n",
-          decrypted, samples, rate, channels);
+          decrypted, verified_samples, rate, channels);
   std::vector<uint8_t> stats(16);
-  uint32_t values[] = {decrypted, samples, rate, channels};
+  uint32_t values[] = {decrypted, verified_samples, rate, channels};
   memcpy(stats.data(), values, sizeof(values));
   WriteFrame(stats);
   if (emit_pcm) {
