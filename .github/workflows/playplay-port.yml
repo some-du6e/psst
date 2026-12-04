@@ -61,13 +61,13 @@ jobs:
         run: cargo test -p psst-core --features cpal --lib
       - name: Build player and silent live probe
         run: |
-          cargo build --release -p psst-gui
-          cargo build --release -p psst-core --features cpal --example native_probe
+          cargo build --profile native-test -p psst-gui
+          cargo build --profile native-test -p psst-core --features cpal --example native_probe
       - name: Assemble experimental package
         shell: pwsh
         run: |
-          Copy-Item target/release/psst-gui.exe dist/psst-native-playplay.exe
-          Copy-Item target/release/examples/native_probe.exe dist/
+          Copy-Item target/native-test/psst-gui.exe dist/psst-native-playplay.exe
+          Copy-Item target/native-test/examples/native_probe.exe dist/
           Copy-Item -Recurse generated/licenses dist/
           Copy-Item native/playplay/NOTICE.md,native/playplay/LICENSE.spotiya dist/
       - uses: actions/upload-artifact@v4

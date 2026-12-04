@@ -140,22 +140,40 @@ impl Cdn {
         let client_token = self.client_token_provider.get().map_err(|err| {
             Error::ConfigError(format!("PlayPlay client token acquisition failed: {err}"))
         })?;
+        let country = self
+            .session
+            .connected()?
+            .get_country_code()
+            .unwrap_or_default();
+        let user_agent = format!(
+            "Spotify/{} {}/0 (psst)",
+            crate::system_info::SPOTIFY_SEMANTIC_VERSION,
+            if cfg!(windows) { "Win32" } else { "Linux" }
+        );
         log::info!("native PlayPlay: requesting file license");
         let mut response = self
             .agent
             .post(&url)
+            .query("product", "0")
+            .query("country", &country)
+            .query("salt", rand::random::<u32>().to_string())
             .header(
                 "Authorization",
                 &format!("Bearer {}", access_token.access_token),
             )
             .header("client-token", &client_token)
+            .header("User-Agent", &user_agent)
             .header("Content-Type", "application/x-protobuf")
+            .config()
+            .http_status_as_error(false)
+            .build()
             .send(body)
             .map_err(|err| {
                 Error::AudioFetchingError(Box::new(std::io::Error::other(format!(
                     "PlayPlay license request failed: {err}"
                 ))))
             })?;
+        let status = response.status().as_u16();
         let mut license = Vec::new();
         response
             .body_mut()
@@ -165,7 +183,53 @@ impl Cdn {
         if license.len() > 65536 {
             return Err(Error::UnexpectedResponse);
         }
+        if !(200..300).contains(&status) {
+            return Err(playplay_http_error(status, &license));
+        }
         Ok(license)
+    }
+}
+
+fn playplay_http_error(status: u16, body: &[u8]) -> Error {
+    // Keep server explanations useful without dumping binary licenses or request material.
+    let explanation = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| {
+            json.pointer("/error/message")
+                .or_else(|| json.get("error_description"))
+                .and_then(|value| value.as_str())
+                .map(|text| {
+                    text.chars()
+                        .filter(|c| !c.is_control())
+                        .take(256)
+                        .collect::<String>()
+                })
+        });
+    let suffix = explanation
+        .map(|text| format!(": {text}"))
+        .unwrap_or_default();
+    Error::AudioFetchingError(Box::new(std::io::Error::other(format!(
+        "PlayPlay license request rejected: HTTP {status}{suffix} (response bytes: {})",
+        body.len()
+    ))))
+}
+
+#[cfg(test)]
+mod playplay_tests {
+    use super::playplay_http_error;
+
+    #[test]
+    fn license_error_reports_status_and_known_json_explanation() {
+        let err = playplay_http_error(
+            403,
+            br#"{"error":{"message":"license denied"},"token":"private"}"#,
+        );
+        let message = err.to_string();
+        assert!(message.contains("HTTP 403: license denied"));
+        assert!(!message.contains("private"));
+        assert!(!playplay_http_error(403, &[0xaa; 16])
+            .to_string()
+            .contains("170"));
     }
 }
 
