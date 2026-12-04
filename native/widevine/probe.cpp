@@ -2,23 +2,33 @@
 #define NOMINMAX
 #include "include/content_decryption_module.h"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <io.h>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <windows.h>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/encryption_info.h>
+#include <libavutil/log.h>
+}
 
 constexpr uint32_t kBound = 65536;
 using Clock = std::chrono::steady_clock;
 
-std::vector<uint8_t> ReadFrame() {
+std::vector<uint8_t> ReadFrame(uint32_t bound = kBound) {
   uint32_t length = 0;
-  if (fread(&length, 4, 1, stdin) != 1 || !length || length > kBound)
+  if (fread(&length, 4, 1, stdin) != 1 || !length || length > bound)
     throw std::runtime_error("invalid input frame");
   std::vector<uint8_t> data(length);
   if (fread(data.data(), 1, length, stdin) != length)
@@ -200,8 +210,234 @@ void *GetHost(int version, void *data) {
   return nullptr;
 }
 
+namespace ff {
+#define FF_API_LIST(F)                                                         \
+  F(avformat_alloc_context)                                                    \
+  F(avio_alloc_context)                                                        \
+  F(av_malloc) F(av_freep) F(avio_context_free) F(avformat_open_input)         \
+      F(avformat_close_input) F(av_read_frame) F(av_packet_alloc)              \
+          F(av_packet_unref) F(av_packet_free) F(av_packet_get_side_data)      \
+              F(av_packet_make_writable) F(avcodec_find_decoder)               \
+                  F(avcodec_alloc_context3) F(avcodec_parameters_to_context)   \
+                      F(avcodec_open2) F(avcodec_send_packet)                  \
+                          F(avcodec_receive_frame) F(av_frame_alloc)           \
+                              F(av_frame_unref) F(av_frame_free)               \
+                                  F(avcodec_free_context)                      \
+                                      F(av_encryption_info_get_side_data)      \
+                                          F(av_encryption_info_free)           \
+                                              F(av_log_set_level)
+#define FF_DECLARE(name) decltype(&::name) name = nullptr;
+FF_API_LIST(FF_DECLARE)
+#undef FF_DECLARE
+#define FF_STRING_INNER(value) #value
+#define FF_STRING(value) FF_STRING_INNER(value)
+void Load() {
+  wchar_t executable[32768];
+  DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+  if (!length || length == 32768)
+    throw std::runtime_error("helper path unavailable");
+  auto root = std::filesystem::path(executable).parent_path();
+  HMODULE libraries[3] = {};
+  const char *names[] = {
+      "avutil-" FF_STRING(LIBAVUTIL_VERSION_MAJOR) ".dll",
+      "avcodec-" FF_STRING(LIBAVCODEC_VERSION_MAJOR) ".dll",
+      "avformat-" FF_STRING(LIBAVFORMAT_VERSION_MAJOR) ".dll"};
+  for (size_t i = 0; i < 3; ++i) {
+    libraries[i] = LoadLibraryExW((root / names[i]).c_str(), nullptr,
+                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                      LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!libraries[i])
+      throw std::runtime_error("native FFmpeg DLL load failed");
+  }
+#define FF_LOAD(name)                                                          \
+  for (HMODULE library : libraries) {                                          \
+    if (!name)                                                                 \
+      name = reinterpret_cast<decltype(name)>(GetProcAddress(library, #name)); \
+  }                                                                            \
+  if (!name)                                                                   \
+    throw std::runtime_error("native FFmpeg export missing: " #name);
+  FF_API_LIST(FF_LOAD)
+#undef FF_LOAD
+  av_log_set_level(AV_LOG_QUIET);
+}
+} // namespace ff
+
+class Block final : public cdm::DecryptedBlock {
+public:
+  cdm::Buffer *buffer = nullptr;
+  int64_t timestamp = 0;
+  ~Block() {
+    if (buffer)
+      buffer->Destroy();
+  }
+  void SetDecryptedBuffer(cdm::Buffer *value) override { buffer = value; }
+  cdm::Buffer *DecryptedBuffer() override { return buffer; }
+  void SetTimestamp(int64_t value) override { timestamp = value; }
+  int64_t Timestamp() const override { return timestamp; }
+};
+
+struct MediaInput {
+  const std::vector<uint8_t> &bytes;
+  int64_t position = 0;
+  AVFormatContext *format = nullptr;
+  AVIOContext *io = nullptr;
+  AVCodecContext *decoder = nullptr;
+  AVPacket *packet = nullptr;
+  AVFrame *frame = nullptr;
+  explicit MediaInput(const std::vector<uint8_t> &data) : bytes(data) {}
+  ~MediaInput() {
+    if (frame)
+      ff::av_frame_free(&frame);
+    if (packet)
+      ff::av_packet_free(&packet);
+    if (decoder)
+      ff::avcodec_free_context(&decoder);
+    if (format)
+      ff::avformat_close_input(&format);
+    if (io) {
+      ff::av_freep(&io->buffer);
+      ff::avio_context_free(&io);
+    }
+  }
+  static int Read(void *context, uint8_t *buffer, int size) {
+    auto &input = *static_cast<MediaInput *>(context);
+    if (input.position >= static_cast<int64_t>(input.bytes.size()))
+      return AVERROR_EOF;
+    int count = static_cast<int>(
+        std::min<int64_t>(size, input.bytes.size() - input.position));
+    memcpy(buffer, input.bytes.data() + input.position, count);
+    input.position += count;
+    return count;
+  }
+  static int64_t Seek(void *context, int64_t offset, int whence) {
+    auto &input = *static_cast<MediaInput *>(context);
+    if (whence == AVSEEK_SIZE)
+      return input.bytes.size();
+    whence &= ~AVSEEK_FORCE;
+    int64_t base = whence == SEEK_SET   ? 0
+                   : whence == SEEK_CUR ? input.position
+                   : whence == SEEK_END
+                       ? static_cast<int64_t>(input.bytes.size())
+                       : -1;
+    if (base < 0 || offset < -base ||
+        offset > static_cast<int64_t>(input.bytes.size()) - base)
+      return AVERROR(EINVAL);
+    input.position = base + offset;
+    return input.position;
+  }
+};
+
+void DecodeSample(Host &host, const std::vector<uint8_t> &bytes) {
+  ff::Load();
+  MediaInput input(bytes);
+  auto *buffer = static_cast<uint8_t *>(ff::av_malloc(32768));
+  if (!buffer)
+    throw std::runtime_error("media buffer allocation failed");
+  input.io = ff::avio_alloc_context(buffer, 32768, 0, &input, MediaInput::Read,
+                                    nullptr, MediaInput::Seek);
+  if (!input.io) {
+    ff::av_freep(&buffer);
+    throw std::runtime_error("media IO allocation failed");
+  }
+  input.format = ff::avformat_alloc_context();
+  if (!input.format)
+    throw std::runtime_error("demux allocation failed");
+  input.format->pb = input.io;
+  input.format->flags |= AVFMT_FLAG_CUSTOM_IO;
+  if (ff::avformat_open_input(&input.format, nullptr, nullptr, nullptr) < 0)
+    throw std::runtime_error("encrypted MP4 demux failed");
+  int stream = -1;
+  for (unsigned i = 0; i < input.format->nb_streams; ++i)
+    if (input.format->streams[i]->codecpar->codec_id == AV_CODEC_ID_AAC) {
+      stream = i;
+      break;
+    }
+  if (stream < 0)
+    throw std::runtime_error("MP4 has no AAC stream");
+  const AVCodec *codec = ff::avcodec_find_decoder(AV_CODEC_ID_AAC);
+  input.decoder = ff::avcodec_alloc_context3(codec);
+  if (!codec || !input.decoder ||
+      ff::avcodec_parameters_to_context(
+          input.decoder, input.format->streams[stream]->codecpar) < 0 ||
+      ff::avcodec_open2(input.decoder, codec, nullptr) < 0)
+    throw std::runtime_error("native AAC decoder initialization failed");
+  input.packet = ff::av_packet_alloc();
+  input.frame = ff::av_frame_alloc();
+  if (!input.packet || !input.frame)
+    throw std::runtime_error("audio packet allocation failed");
+  uint32_t decrypted = 0, samples = 0, rate = 0, channels = 0;
+  for (unsigned count = 0; count < 256 && samples < 96000; ++count) {
+    if (ff::av_read_frame(input.format, input.packet) < 0)
+      break;
+    if (input.packet->stream_index != stream) {
+      ff::av_packet_unref(input.packet);
+      continue;
+    }
+    size_t size = 0;
+    const uint8_t *side = ff::av_packet_get_side_data(
+        input.packet, AV_PKT_DATA_ENCRYPTION_INFO, &size);
+    if (side) {
+      std::unique_ptr<AVEncryptionInfo, decltype(ff::av_encryption_info_free)>
+          info(ff::av_encryption_info_get_side_data(side, size),
+               ff::av_encryption_info_free);
+      if (!info || info->scheme != 0x63656e63u || info->key_id_size != 16 ||
+          (info->iv_size != 8 && info->iv_size != 16) ||
+          info->subsample_count > 1024 || input.packet->size <= 0 ||
+          input.packet->size > static_cast<int>(kBound))
+        throw std::runtime_error("unsupported CENC sample metadata");
+      std::vector<cdm::SubsampleEntry> subsamples;
+      for (uint32_t i = 0; i < info->subsample_count; ++i)
+        subsamples.push_back({info->subsamples[i].bytes_of_clear_data,
+                              info->subsamples[i].bytes_of_protected_data});
+      cdm::InputBuffer_2 encrypted{};
+      encrypted.data = input.packet->data;
+      encrypted.data_size = input.packet->size;
+      encrypted.encryption_scheme = cdm::EncryptionScheme::kCenc;
+      encrypted.key_id = info->key_id;
+      encrypted.key_id_size = info->key_id_size;
+      encrypted.iv = info->iv;
+      encrypted.iv_size = info->iv_size;
+      encrypted.subsamples = subsamples.data();
+      encrypted.num_subsamples = static_cast<uint32_t>(subsamples.size());
+      Block block;
+      cdm::Status status = cdm::kDecryptError;
+      host.Call(
+          [&](auto *module) { status = module->Decrypt(encrypted, &block); });
+      if (status != cdm::kSuccess || !block.buffer ||
+          block.buffer->Size() != static_cast<uint32_t>(input.packet->size)) {
+        fprintf(stderr, "native CDM: decrypt status=%u\n",
+                static_cast<unsigned>(status));
+        throw std::runtime_error("native CDM sample decryption failed");
+      }
+      if (ff::av_packet_make_writable(input.packet) < 0)
+        throw std::runtime_error("packet allocation failed");
+      memcpy(input.packet->data, block.buffer->Data(), block.buffer->Size());
+      ++decrypted;
+    }
+    if (ff::avcodec_send_packet(input.decoder, input.packet) < 0)
+      throw std::runtime_error("decrypted AAC packet rejected by decoder");
+    ff::av_packet_unref(input.packet);
+    while (ff::avcodec_receive_frame(input.decoder, input.frame) == 0) {
+      samples += input.frame->nb_samples;
+      rate = input.frame->sample_rate;
+      channels = input.frame->ch_layout.nb_channels;
+      ff::av_frame_unref(input.frame);
+    }
+  }
+  if (!decrypted || !samples || !rate || !channels)
+    throw std::runtime_error("no decrypted audio samples decoded");
+  fprintf(stderr,
+          "native CDM: decrypted_packets=%u decoded_samples=%u sample_rate=%u "
+          "channels=%u; no audio device opened\n",
+          decrypted, samples, rate, channels);
+  std::vector<uint8_t> stats(16);
+  uint32_t values[] = {decrypted, samples, rate, channels};
+  memcpy(stats.data(), values, sizeof(values));
+  WriteFrame(stats);
+}
+
 int wmain(int argc, wchar_t **argv) {
-  if (argc != 2) {
+  if (argc != 2 && (argc != 3 || wcscmp(argv[2], L"--decode-sample") != 0)) {
     fprintf(stderr, "expected absolute CDM DLL path\n");
     return 2;
   }
@@ -264,6 +500,8 @@ int wmain(int argc, wchar_t **argv) {
               "untested\n",
               host.usable_keys);
       WriteFrame(std::vector<uint8_t>{1});
+      if (argc == 3)
+        DecodeSample(host, ReadFrame(4 * 1024 * 1024));
       result = 0;
     } catch (const std::exception &e) {
       fprintf(stderr, "native CDM failed: %s\n", e.what());

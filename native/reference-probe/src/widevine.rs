@@ -8,6 +8,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+struct TrackInit {
+    pssh: Vec<u8>,
+    file_id: String,
+    format: u32,
+}
+
 fn service_certificate(envelope: &[u8]) -> Result<Vec<u8>> {
     fn varint(bytes: &[u8], position: &mut usize) -> Result<u64> {
         let mut value = 0;
@@ -243,7 +249,7 @@ fn hls_pssh(playlist: &str) -> Result<Option<Vec<u8>>> {
 async fn playback_pssh(
     session: &Session,
     id: psst_core::item_id::ItemId,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<TrackInit>> {
     let uri = format!("spotify:track:{}", id.to_base62());
     let endpoint = format!("/track-playback/v1/media/{uri}?manifestFileFormat=file_ids_mp4");
     let mut headers = http::HeaderMap::new();
@@ -270,6 +276,11 @@ async fn playback_pssh(
         files.len()
     );
     for file in files {
+        let format = file["format"]
+            .as_u64()
+            .map(|value| value as u32)
+            .or_else(|| file["format"].as_str().and_then(|value| value.parse().ok()))
+            .ok_or("manifest format is invalid")?;
         let file_id = file["file_id"]
             .as_str()
             .ok_or("manifest file ID is missing")?;
@@ -279,7 +290,11 @@ async fn playback_pssh(
         if let Some(pssh) =
             tokio::time::timeout(Duration::from_secs(20), seektable(session, file_id)).await??
         {
-            return Ok(Some(pssh));
+            return Ok(Some(TrackInit {
+                pssh,
+                file_id: file_id.to_owned(),
+                format,
+            }));
         }
         let endpoint = format!("/sneaktables/v2/hls/1/{file_id}/audio.m3u8");
         let mut headers = http::HeaderMap::new();
@@ -299,13 +314,17 @@ async fn playback_pssh(
         }
         if let Some(pssh) = hls_pssh(std::str::from_utf8(&playlist)?)? {
             println!("native Widevine probe: real track PSSH found through playback manifest and HLS, bytes={}", pssh.len());
-            return Ok(Some(pssh));
+            return Ok(Some(TrackInit {
+                pssh,
+                file_id: file_id.to_owned(),
+                format,
+            }));
         }
     }
     Ok(None)
 }
 
-async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>> {
+async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<TrackInit>> {
     let id = psst_core::item_id::ItemId::from_raw(
         track.gid.as_deref().ok_or("track ID is missing")?,
         psst_core::item_id::ItemIdType::Track,
@@ -350,6 +369,13 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
         if !format.starts_with("MP4_") && !format.starts_with("AAC_") {
             continue;
         }
+        let code = match format {
+            "MP4_128" => 10,
+            "MP4_256" => 11,
+            "AAC_24" => 8,
+            "AAC_48" => 9,
+            _ => continue,
+        };
         let id = file["file_id"]
             .as_str()
             .ok_or("modern metadata file ID is missing")?;
@@ -360,10 +386,70 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
             tokio::time::timeout(Duration::from_secs(20), seektable(session, id)).await??
         {
             println!("native Widevine probe: real track PSSH found through version 4 metadata, format={format}, bytes={}", pssh.len());
-            return Ok(Some(pssh));
+            return Ok(Some(TrackInit {
+                pssh,
+                file_id: id.to_owned(),
+                format: code,
+            }));
         }
     }
     Ok(None)
+}
+
+async fn media_sample(session: &Session, selected: &TrackInit) -> Result<Vec<u8>> {
+    let endpoint = format!(
+        "/storage-resolve/v2/files/audio/interactive/{}/{}?alt=json",
+        selected.format, selected.file_id
+    );
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json"),
+    );
+    let locations = tokio::time::timeout(
+        Duration::from_secs(20),
+        session
+            .spclient()
+            .request(&http::Method::GET, &endpoint, Some(headers), None),
+    )
+    .await??;
+    if locations.len() > 65536 {
+        return Err("CDN resolution exceeds bound".into());
+    }
+    let locations: serde_json::Value = serde_json::from_slice(&locations)?;
+    let uri = locations["cdnurl"][0]
+        .as_str()
+        .ok_or("MP4 storage resolution has no CDN URL")?;
+    if !uri.starts_with("https://") {
+        return Err("MP4 CDN URL is not HTTPS".into());
+    }
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let request = http::Request::builder()
+        .uri(uri)
+        .header(http::header::RANGE, format!("bytes=0-{}", LIMIT - 1))
+        .body(bytes::Bytes::new())?;
+    let mut response = session.http_client().request_fut(request)?.await?;
+    if !response.status().is_success() {
+        return Err(format!("encrypted sample HTTP {}", response.status()).into());
+    }
+    let mut sample = Vec::new();
+    while let Some(frame) = response.body_mut().frame().await {
+        if let Some(data) = frame?.data_ref() {
+            let count = data.len().min(LIMIT - sample.len());
+            sample.extend_from_slice(&data[..count]);
+            if sample.len() == LIMIT {
+                break;
+            }
+        }
+    }
+    if sample.is_empty() {
+        return Err("encrypted MP4 sample is empty".into());
+    }
+    println!(
+        "native Widevine probe: fetched bounded encrypted MP4 sample, bytes={}",
+        sample.len()
+    );
+    Ok(sample)
 }
 
 #[cfg(test)]
@@ -466,7 +552,11 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
                     "native Widevine probe: real track PSSH found, format={format}, bytes={}",
                     data.len()
                 );
-                pssh = Some(data);
+                pssh = Some(TrackInit {
+                    pssh: data,
+                    file_id: id.to_base16(),
+                    format: format as u32,
+                });
                 break;
             }
         }
@@ -480,6 +570,8 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
             .await?
             .ok_or("track metadata contains no usable Widevine PSSH")?,
     };
+    let media =
+        tokio::time::timeout(Duration::from_secs(30), media_sample(session, &pssh)).await??;
     let certificate = service_certificate(&license(session, &[8, 4]).await?)?;
     println!(
         "native Widevine probe: unwrapped signed service certificate, bytes={}",
@@ -492,6 +584,7 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
     let mut command = tokio::process::Command::new(helper);
     command
         .arg(module)
+        .arg("--decode-sample")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -503,7 +596,7 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
     let mut output = child.stdout.take().ok_or("helper stdout is missing")?;
     let exchange = async {
         write_frame(&mut input, &certificate).await?;
-        write_frame(&mut input, &pssh).await?;
+        write_frame(&mut input, &pssh.pssh).await?;
         let challenge = read_frame(&mut output).await?;
         println!(
             "native Widevine probe: requesting real track license, challenge bytes={}",
@@ -514,6 +607,21 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
         if read_frame(&mut output).await? != [1] {
             return Err::<(), Box<dyn Error>>("CDM did not confirm a usable license".into());
         }
+        input.write_u32_le(media.len() as u32).await?;
+        input.write_all(&media).await?;
+        input.flush().await?;
+        let stats = read_frame(&mut output).await?;
+        if stats.len() != 16 {
+            return Err("invalid native decode statistics".into());
+        }
+        let values: Vec<_> = stats
+            .chunks_exact(4)
+            .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
+            .collect();
+        if values.contains(&0) {
+            return Err("native sample decode reported no usable audio".into());
+        }
+        println!("native Widevine probe: decrypted_packets={} decoded_samples={} sample_rate={} channels={}; no audio device opened", values[0], values[1], values[2], values[3]);
         Ok(())
     };
     tokio::time::timeout(Duration::from_secs(55), exchange).await??;
@@ -522,6 +630,6 @@ pub async fn run(session: &Session, track: &Track) -> Result<()> {
     if !exit.success() {
         return Err("native CDM host exited unsuccessfully".into());
     }
-    println!("native Widevine probe: real track license installed in CDM; audio decryption and playback untested");
+    println!("native Widevine probe: real track samples decrypted by installed CDM and decoded as AAC; audible playback untested");
     Ok(())
 }

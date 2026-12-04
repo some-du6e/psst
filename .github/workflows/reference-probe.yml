@@ -20,9 +20,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --manifest-path native/reference-probe/Cargo.toml -- --check
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Prepare pinned native media libraries
+        run: python native/widevine/prepare_ffmpeg.py
       - name: Build native CDM host
-        shell: cmd
-        run: cl /std:c++17 /EHsc /W4 /O2 native\widevine\probe.cpp /Fe:psst-widevine-probe.exe
+        shell: pwsh
+        run: |
+          $media = Get-ChildItem native/widevine/ffmpeg -Directory | Select-Object -First 1
+          & cl /std:c++17 /EHsc /W4 /O2 "/I$($media.FullName)/include" native/widevine/probe.cpp /Fe:psst-widevine-probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build comparison probe
         run: cargo build --release --manifest-path native/reference-probe/Cargo.toml
       - name: Test native license probe metadata selection
@@ -36,4 +41,7 @@ jobs:
             psst-widevine-probe.exe
             native/widevine/NOTICE.md
             native/widevine/LICENSE.chromium
+            native/widevine/ffmpeg/*/bin/*.dll
+            native/widevine/ffmpeg/*/LICENSE*
+            native/widevine/ffmpeg/*/doc/**
           retention-days: 7
