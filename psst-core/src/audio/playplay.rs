@@ -237,7 +237,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub fn request_body(version: u32, token: &[u8; 16], device: &[u8], seconds: u64) -> Vec<u8> {
+pub fn request_body(version: u32, token: &[u8; 16], seconds: u64) -> Vec<u8> {
     fn varint(mut value: u64, out: &mut Vec<u8>) {
         while value > 127 {
             out.push(value as u8 | 128);
@@ -249,11 +249,7 @@ pub fn request_body(version: u32, token: &[u8; 16], device: &[u8], seconds: u64)
     varint(version.into(), &mut out);
     out.extend([18, 16]);
     out.extend(token);
-    if !device.is_empty() {
-        out.push(26);
-        varint(device.len() as u64, &mut out);
-        out.extend(device);
-    }
+    // Field 3 is an optional cache_id. A device ID is not a cached-license identifier.
     out.extend([32, 1, 40, 1, 48]);
     varint(seconds, &mut out);
     out
@@ -339,6 +335,15 @@ fn parse_license(raw: &[u8]) -> io::Result<([u8; 16], [u8; 4])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn license_request_omits_cache_id_without_a_cached_license() {
+        // version=5, token=16 bytes, interactive audio track, timestamp=128 seconds.
+        let mut expected = vec![8, 5, 18, 16];
+        expected.extend([0x42; 16]);
+        expected.extend([32, 1, 40, 1, 48, 128, 1]);
+        assert_eq!(request_body(5, &[0x42; 16], 128), expected);
+    }
 
     fn license() -> Vec<u8> {
         let mut raw = vec![10, 16];

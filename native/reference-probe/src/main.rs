@@ -61,7 +61,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (version, token) = decoder.configuration()?;
     // Leave the reference's client identity, token acquisition and HTTP implementation intact.
     let reference_config = reference::config::SessionConfig::default();
-    let device = reference_config.device_id.clone();
     let session = reference::session::Session::new(reference_config, None);
     println!("reference probe: connecting using original backend authentication");
     tokio::time::timeout(Duration::from_secs(30), session.connect(credentials, false)).await??;
@@ -69,7 +68,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let body = request_body(version, &token, device.as_bytes(), seconds);
+    let body = request_body(version, &token, seconds);
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,

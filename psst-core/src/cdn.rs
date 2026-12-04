@@ -125,12 +125,7 @@ impl Cdn {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| Error::ConfigError("System clock is before Unix epoch".into()))?
             .as_secs();
-        let body = crate::audio::playplay::request_body(
-            version,
-            token,
-            crate::system_info::device_id().as_bytes(),
-            seconds,
-        );
+        let body = crate::audio::playplay::request_body(version, token, seconds);
         let base = self.get_spclient_base()?;
         let url = format!("{base}/playplay/v1/key/{}", file.to_base16());
         log::info!("native PlayPlay: acquiring access token");
