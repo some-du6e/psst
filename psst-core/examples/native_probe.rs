@@ -17,6 +17,26 @@ struct Config {
     credentials: Credentials,
 }
 
+struct ProbeLog;
+
+impl log::Log for ProbeLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info
+            && matches!(
+                metadata.target(),
+                "psst_core::player::item" | "psst_core::session::audio_key" | "psst_core::cdn"
+            )
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("probe: {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
     if args.len() != 3 {
@@ -61,6 +81,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    static LOGGER: ProbeLog = ProbeLog;
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
     if let Err(err) = run() {
         eprintln!("probe failed: {err}");
         std::process::exit(1);

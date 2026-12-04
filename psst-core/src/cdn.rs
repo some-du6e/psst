@@ -133,8 +133,14 @@ impl Cdn {
         );
         let base = self.get_spclient_base()?;
         let url = format!("{base}/playplay/v1/key/{}", file.to_base16());
-        let access_token = self.login5.get_access_token(&self.session)?;
-        let client_token = self.client_token_provider.get()?;
+        log::info!("native PlayPlay: acquiring access token");
+        let access_token = self.login5.get_access_token(&self.session).map_err(|err| {
+            Error::ConfigError(format!("PlayPlay access token acquisition failed: {err}"))
+        })?;
+        let client_token = self.client_token_provider.get().map_err(|err| {
+            Error::ConfigError(format!("PlayPlay client token acquisition failed: {err}"))
+        })?;
+        log::info!("native PlayPlay: requesting file license");
         let mut response = self
             .agent
             .post(&url)
@@ -144,7 +150,12 @@ impl Cdn {
             )
             .header("client-token", &client_token)
             .header("Content-Type", "application/x-protobuf")
-            .send(body)?;
+            .send(body)
+            .map_err(|err| {
+                Error::AudioFetchingError(Box::new(std::io::Error::other(format!(
+                    "PlayPlay license request failed: {err}"
+                ))))
+            })?;
         let mut license = Vec::new();
         response
             .body_mut()
