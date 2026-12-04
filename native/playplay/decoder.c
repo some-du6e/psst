@@ -37,7 +37,7 @@ static int monotonic_time(struct timespec *out) {
 #define STACK UINT64_C(0x300f0000)
 #define RETURN_PC UINT64_C(0x2000f000)
 #define CONTEXT UINT64_C(0x20003000)
-#define OPAQUE UINT64_C(0x20003400)
+#define DECODER_OPAQUE UINT64_C(0x20003400)
 #define SOURCE UINT64_C(0x20003500)
 #define DESTINATION UINT64_C(0x2000a000)
 #define MAX_CHUNK 24576
@@ -347,8 +347,8 @@ static bool setup_key(struct engine *e, const uint8_t key[16], const uint8_t ext
     put_reg(e, UC_X86_REG_RBX, 0);
     put_reg(e, UC_X86_REG_R13, 0x20000000);
     if (!run(e, 0xbe9085, 0xbe9bd3, 20000000)) return false;
-    if (!memory_read(e, STACK + 0xe0, opaque, sizeof(opaque)) || !memory_write(e, OPAQUE, opaque, sizeof(opaque)) || !memory_write(e, CONTEXT, context, sizeof(context))) return false;
-    const uint64_t args[] = {CONTEXT, OPAQUE};
+    if (!memory_read(e, STACK + 0xe0, opaque, sizeof(opaque)) || !memory_write(e, DECODER_OPAQUE, opaque, sizeof(opaque)) || !memory_write(e, CONTEXT, context, sizeof(context))) return false;
+    const uint64_t args[] = {CONTEXT, DECODER_OPAQUE};
     return invoke(e, 0x143f7be, args, ARRAY_SIZE(args));
 }
 
