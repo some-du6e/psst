@@ -240,6 +240,7 @@ fn load_audio_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item_id::FileId;
     use librespot_protocol::metadata::{
         audio_file::Format, restriction::Country_restriction, AudioFile, Restriction,
     };
