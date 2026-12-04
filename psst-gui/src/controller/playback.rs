@@ -33,8 +33,8 @@ use crate::{
         QueueBehavior, QueueEntry, Track,
     },
     soloist::{
-        Soloist, SoloistCommand, SoloistDirs, SoloistStatus, SoloistTrack, SoloistUpdate,
-        DJ_URI, SOLOIST_UPDATE,
+        Soloist, SoloistCommand, SoloistDirs, SoloistStatus, SoloistTrack, SoloistUpdate, DJ_URI,
+        SOLOIST_UPDATE,
     },
     ui::lyrics,
     webapi::WebApi,

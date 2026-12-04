@@ -14,7 +14,6 @@ use std::{
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -44,7 +43,10 @@ pub enum SoloistCommand {
     Play(String),
     /// Play `uris` as a list starting at `position`: the first song plays,
     /// the rest go to Soloist's queue.
-    PlayList { uris: Vec<String>, position: usize },
+    PlayList {
+        uris: Vec<String>,
+        position: usize,
+    },
     Resume,
     Pause,
     Next,
@@ -175,9 +177,7 @@ fn run(
                 let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
             }
             Exit::Expired => {
-                return Err(
-                    "Spotify's current Soloist build has expired. Try again later.".into(),
-                )
+                return Err("Spotify's current Soloist build has expired. Try again later.".into())
             }
             Exit::Crashed(why) => return Err(why),
         }
@@ -231,8 +231,7 @@ fn download(builds: &Path) -> Result<PathBuf, String> {
         let index = (0..archive.len())
             .find(|&i| {
                 archive.by_index(i).is_ok_and(|f| {
-                    f.is_file()
-                        && Path::new(f.name()).file_name() == Some("soloist.exe".as_ref())
+                    f.is_file() && Path::new(f.name()).file_name() == Some("soloist.exe".as_ref())
                 })
             })
             .ok_or("Soloist's download has no soloist.exe")?;
@@ -605,12 +604,14 @@ fn track(entity: &Value, context_uri: Option<String>) -> Option<SoloistTrack> {
     let cover = decorations["visual_identity"]["cover"]
         .as_array()
         .and_then(|covers| {
-            ["large", "xlarge", "default", "small"].iter().find_map(|size| {
-                covers
-                    .iter()
-                    .find(|c| c["size"] == *size)
-                    .and_then(|c| c["url"].as_str())
-            })
+            ["large", "xlarge", "default", "small"]
+                .iter()
+                .find_map(|size| {
+                    covers
+                        .iter()
+                        .find(|c| c["size"] == *size)
+                        .and_then(|c| c["url"].as_str())
+                })
         })
         .map(String::from);
     Some(SoloistTrack {
@@ -645,8 +646,6 @@ pub fn looks_like_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
-pub type SharedSoloist = Arc<Soloist>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,7 +670,10 @@ mod tests {
             ],
             position: 1,
         });
-        assert_eq!(messages[0], json!({"command": "play", "uri": "spotify:track:b"}));
+        assert_eq!(
+            messages[0],
+            json!({"command": "play", "uri": "spotify:track:b"})
+        );
         assert_eq!(
             messages[1..],
             [json!({"command": "add_to_queue", "uri": "spotify:track:d"})]
