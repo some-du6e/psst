@@ -48,19 +48,24 @@ pub fn list_widget() -> impl Widget<AppState> {
         utils::spinner_widget,
         || {
             List::new(|| {
-                Label::raw()
-                    .with_line_break_mode(LineBreaking::WordWrap)
-                    .with_text_size(theme::TEXT_SIZE_SMALL)
-                    .lens(Ctx::data().then(Playlist::name))
-                    .expand_width()
-                    .padding(Insets::uniform_xy(theme::grid(2.0), theme::grid(0.6)))
-                    .link()
-                    .on_left_click(|ctx, _, playlist, _| {
-                        ctx.submit_command(
-                            cmd::NAVIGATE.with(Nav::PlaylistDetail(playlist.data.link())),
-                        );
-                    })
-                    .context_menu(playlist_menu_ctx)
+                Either::new(
+                    |_: &WithCtx<Playlist>, env: &druid::Env| env.get(theme::SPOTIFY_LAYOUT),
+                    library_row_widget(),
+                    Label::raw()
+                        .with_line_break_mode(LineBreaking::WordWrap)
+                        .with_text_size(theme::TEXT_SIZE_SMALL)
+                        .lens(Ctx::data().then(Playlist::name))
+                        .expand_width()
+                        .padding(Insets::uniform_xy(theme::grid(2.0), theme::grid(0.6))),
+                )
+                .link()
+                .rounded(theme::BUTTON_BORDER_RADIUS)
+                .on_left_click(|ctx, _, playlist, _| {
+                    ctx.submit_command(
+                        cmd::NAVIGATE.with(Nav::PlaylistDetail(playlist.data.link())),
+                    );
+                })
+                .context_menu(playlist_menu_ctx)
             })
         },
         utils::error_widget,
@@ -381,6 +386,41 @@ pub fn playlist_widget(horizontal: bool) -> impl Widget<WithCtx<Playlist>> {
             ctx.submit_command(cmd::NAVIGATE.with(Nav::PlaylistDetail(playlist.data.link())));
         })
         .context_menu(playlist_menu_ctx)
+}
+
+/// A "Your Library" row (`xpui-routes-your-library-x.css`): 8px padding
+/// around a 48px cover with 4px corners, then the name and, subdued,
+/// "Playlist • owner".
+fn library_row_widget() -> impl Widget<WithCtx<Playlist>> {
+    let name = Label::raw()
+        .with_line_break_mode(LineBreaking::Clip)
+        .with_text_size(16.0)
+        .lens(Ctx::data().then(Playlist::name));
+    let subtitle = Label::dynamic(|playlist: &WithCtx<Playlist>, _| {
+        let owner = &playlist.data.owner.display_name;
+        if owner.is_empty() {
+            "Playlist".to_string()
+        } else {
+            format!("Playlist \u{2022} {owner}")
+        }
+    })
+    .with_line_break_mode(LineBreaking::Clip)
+    .with_text_size(14.0)
+    .with_text_color(theme::PLACEHOLDER_COLOR);
+    Flex::row()
+        .cross_axis_alignment(druid::widget::CrossAxisAlignment::Center)
+        .with_child(rounded_cover_widget(48.0).lens(Ctx::data()))
+        .with_spacer(12.0)
+        .with_flex_child(
+            Flex::column()
+                .cross_axis_alignment(druid::widget::CrossAxisAlignment::Start)
+                .with_child(name)
+                .with_spacer(2.0)
+                .with_child(subtitle),
+            1.0,
+        )
+        .padding(8.0)
+        .expand_width()
 }
 
 fn cover_widget(size: f64) -> impl Widget<Playlist> {

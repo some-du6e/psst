@@ -220,7 +220,11 @@ fn root_widget() -> impl Widget<AppState> {
 
     let playlists = Flex::column()
         .must_fill_main_axis(true)
-        .with_child(sidebar_menu_widget())
+        .with_child(Either::new(
+            |data: &AppState, _| data.config.theme == Theme::Spotify,
+            library_header_widget(),
+            sidebar_menu_widget(),
+        ))
         .with_default_spacer()
         .with_flex_child(playlists, 1.0)
         .padding(if cfg!(target_os = "macos") {
@@ -289,7 +293,16 @@ fn root_widget() -> impl Widget<AppState> {
         .padding(theme::ROOT_INSETS)
         .background(theme::WINDOW_BACKGROUND_COLOR);
 
-    ThemeScope::new(split)
+    let root = Flex::column()
+        .with_child(Either::new(
+            |data: &AppState, _| data.config.theme == Theme::Spotify,
+            global_nav_widget(),
+            Empty,
+        ))
+        .with_flex_child(split, 1.0)
+        .background(theme::WINDOW_BACKGROUND_COLOR);
+
+    ThemeScope::new(root)
         .controller(SessionController)
         .controller(NavController)
         .controller(SortController)
@@ -418,6 +431,177 @@ fn route_widget() -> impl Widget<AppState> {
         },
     )
     .expand()
+}
+
+/// Spotify's global nav row (`xpui-snapshot.css`): 48px plus the 8px panel
+/// gap above, on black. Back on the left; a round 48px Home button and the
+/// pill search box (50% wide, 350..546px) centered.
+fn global_nav_widget() -> impl Widget<AppState> {
+    let home = icons::HOME
+        .scale((24.0, 24.0))
+        .center()
+        .fix_size(48.0, 48.0)
+        .link()
+        .circle()
+        .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::NAVIGATE.with(Nav::Home)))
+        .env_scope(|env, nav: &AppState| {
+            // `--background-elevated-base` #1f1f1f, highlight #2a2a2a.
+            env.set(theme::LINK_COLD_COLOR, Color::rgb8(0x1f, 0x1f, 0x1f));
+            env.set(theme::LINK_HOT_COLOR, Color::rgb8(0x2a, 0x2a, 0x2a));
+            env.set(theme::LINK_ACTIVE_COLOR, Color::rgb8(0x2a, 0x2a, 0x2a));
+            if matches!(nav.nav, Nav::Home) {
+                env.set(theme::ICON_COLOR, Color::WHITE);
+            }
+        });
+    let search = search::input_widget()
+        .env_scope(|env, _| {
+            env.set(theme::TEXTBOX_INSETS, Insets::uniform_xy(16.0, 13.0));
+            env.set(theme::BACKGROUND_LIGHT, Color::rgb8(0x1f, 0x1f, 0x1f));
+            env.set(theme::BORDER_DARK, Color::rgb8(0x1f, 0x1f, 0x1f));
+            env.set(theme::TEXT_SIZE_NORMAL, 16.0);
+        })
+        .fix_height(48.0);
+    let center = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_child(home)
+        .with_spacer(8.0)
+        .with_flex_child(search, 1.0);
+    Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_child(topbar_back_button_widget())
+        .with_flex_spacer(1.0)
+        .with_child(SizedByWidth::new(center, 0.5, 350.0 + 56.0, 546.0 + 56.0))
+        .with_flex_spacer(1.0)
+        .fix_height(48.0)
+        .padding((8.0, 8.0, 8.0, 0.0))
+}
+
+/// The "Your Library" header with Spotify's filter chips: 32px pills,
+/// `#ffffff1a` at rest, white with black text when selected.
+fn library_header_widget() -> impl Widget<AppState> {
+    let title = Label::new("Your Library")
+        .with_font(theme::UI_FONT_MEDIUM)
+        .with_text_size(16.0)
+        .padding((8.0, 4.0))
+        .fix_height(40.0);
+    let chip = |label: &'static str, nav: Nav| {
+        let selected = nav.clone();
+        Label::new(label)
+            .with_text_size(14.0)
+            .padding((12.0, 0.0))
+            .center()
+            .fix_height(32.0)
+            .link()
+            .circle()
+            .env_scope(move |env, current: &Nav| {
+                let on = *current == selected;
+                env.set(
+                    theme::LINK_COLD_COLOR,
+                    if on {
+                        Color::WHITE
+                    } else {
+                        Color::rgba8(0xff, 0xff, 0xff, 0x1a)
+                    },
+                );
+                env.set(
+                    theme::LINK_HOT_COLOR,
+                    if on {
+                        Color::rgb8(0xf0, 0xf0, 0xf0)
+                    } else {
+                        Color::rgba8(0xff, 0xff, 0xff, 0x24)
+                    },
+                );
+                env.set(
+                    theme::TEXT_COLOR,
+                    if on { Color::BLACK } else { Color::WHITE },
+                );
+            })
+            .on_left_click(move |ctx, _, _, _| ctx.submit_command(cmd::NAVIGATE.with(nav.clone())))
+            .lens(AppState::nav)
+    };
+    let chips = Flex::row()
+        .with_child(chip("Liked Songs", Nav::SavedTracks))
+        .with_spacer(8.0)
+        .with_child(chip("Albums", Nav::SavedAlbums))
+        .with_spacer(8.0)
+        .with_child(chip("Podcasts", Nav::Shows));
+    Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_child(title)
+        .with_spacer(8.0)
+        .with_child(Scroll::new(chips).horizontal())
+        .padding((16.0, 16.0, 16.0, 8.0))
+}
+
+/// Lays out its child at `fraction` of the available width, clamped.
+struct SizedByWidth<W> {
+    inner: druid::WidgetPod<AppState, W>,
+    fraction: f64,
+    min: f64,
+    max: f64,
+}
+
+impl<W: Widget<AppState>> SizedByWidth<W> {
+    fn new(inner: W, fraction: f64, min: f64, max: f64) -> Self {
+        Self {
+            inner: druid::WidgetPod::new(inner),
+            fraction,
+            min,
+            max,
+        }
+    }
+}
+
+impl<W: Widget<AppState>> Widget<AppState> for SizedByWidth<W> {
+    fn event(
+        &mut self,
+        ctx: &mut druid::EventCtx,
+        event: &druid::Event,
+        data: &mut AppState,
+        env: &Env,
+    ) {
+        self.inner.event(ctx, event, data, env)
+    }
+
+    fn lifecycle(
+        &mut self,
+        ctx: &mut druid::LifeCycleCtx,
+        event: &druid::LifeCycle,
+        data: &AppState,
+        env: &Env,
+    ) {
+        self.inner.lifecycle(ctx, event, data, env)
+    }
+
+    fn update(&mut self, ctx: &mut druid::UpdateCtx, _old: &AppState, data: &AppState, env: &Env) {
+        self.inner.update(ctx, data, env)
+    }
+
+    fn layout(
+        &mut self,
+        ctx: &mut druid::LayoutCtx,
+        bc: &druid::BoxConstraints,
+        data: &AppState,
+        env: &Env,
+    ) -> druid::Size {
+        // Flex hands a flex-spacer row an unbounded width; use the window's.
+        let total = ctx.window().get_size().width;
+        let width = (total * self.fraction)
+            .clamp(self.min, self.max)
+            .min(bc.max().width);
+        let size = self.inner.layout(
+            ctx,
+            &druid::BoxConstraints::tight(druid::Size::new(width, bc.max().height.min(48.0))),
+            data,
+            env,
+        );
+        self.inner.set_origin(ctx, druid::Point::ORIGIN);
+        size
+    }
+
+    fn paint(&mut self, ctx: &mut druid::PaintCtx, data: &AppState, env: &Env) {
+        self.inner.paint(ctx, data, env)
+    }
 }
 
 fn sidebar_menu_widget() -> impl Widget<AppState> {
