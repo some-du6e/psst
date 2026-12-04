@@ -8,7 +8,7 @@ use crate::{
     },
     data::{
         config::SortOrder, Alert, AlertStyle, AppState, Config, Nav, Playable, Playback, Route,
-        ALERT_DURATION,
+        Theme, ALERT_DURATION,
     },
     webapi::WebApi,
     widget::{
@@ -230,9 +230,14 @@ fn root_widget() -> impl Widget<AppState> {
             Insets::ZERO
         });
 
+    // Under the Spotify theme the volume lives in the now-playing bar.
     let controls = Flex::column()
         .with_default_spacer()
-        .with_child(volume_slider())
+        .with_child(Either::new(
+            |data: &AppState, _| data.config.theme == Theme::Spotify,
+            Empty,
+            volume_slider(),
+        ))
         .with_default_spacer()
         .with_child(user::user_widget())
         .center()
@@ -265,7 +270,7 @@ fn root_widget() -> impl Widget<AppState> {
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .with_flex_child(view, 1.0)
         .with_spacer(theme::PANEL_GAP)
-        .with_child(playback::panel_widget())
+        .with_child(playback::panel_widget(volume_slider()))
         .background(theme::PLAYBACK_BG)
         .padding(theme::MAIN_INSETS)
         .env_scope(restore_border_dark);

@@ -3,7 +3,7 @@ use std::time::Duration;
 use druid::{
     kurbo::{Affine, BezPath},
     widget::{CrossAxisAlignment, Either, Flex, Label, LineBreaking, Spinner, ViewSwitcher},
-    BoxConstraints, Cursor, Data, Env, Event, EventCtx, LayoutCtx, LensExt, LifeCycle,
+    BoxConstraints, Color, Cursor, Data, Env, Event, EventCtx, LayoutCtx, LensExt, LifeCycle,
     LifeCycleCtx, MouseButton, PaintCtx, Point, Rect, RenderContext, Size, UpdateCtx, Widget,
     WidgetExt, WidgetPod,
 };
@@ -25,7 +25,7 @@ use crate::{
 
 use super::{episode, library, theme, track, utils};
 
-pub fn panel_widget() -> impl Widget<AppState> {
+pub fn panel_widget(volume: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
     let seek_bar = Maybe::or_empty(SeekBar::new).lens(Playback::now_playing);
     let item_info = Maybe::or_empty(playing_item_widget).lens(Playback::now_playing);
     let controls = Either::new(
@@ -33,10 +33,11 @@ pub fn panel_widget() -> impl Widget<AppState> {
         player_widget(),
         Empty,
     );
-    Flex::column()
+    let classic = Flex::column()
         .with_child(seek_bar)
         .with_child(BarLayout::new(item_info, controls))
-        .lens(AppState::playback)
+        .lens(AppState::playback);
+    spotify_or_classic_bar(classic, volume)
         .controller(PlaybackController::new())
         .on_command(ADD_TO_QUEUE, |_, _, data| {
             data.info_alert("Track added to queue.")
@@ -633,4 +634,456 @@ fn paint_progress_bar(ctx: &mut PaintCtx, data: &NowPlaying, env: &Env) {
         Rect::from_origin_size(Point::new(elapsed.width, 0.0), remaining),
         &remaining_color,
     );
+}
+
+// Spotify's now-playing bar (Theme::Spotify), from `dwp-now-playing-bar.css`:
+// 72px tall, three columns of 30% / 40% (max 722px) / 30% with a 180px
+// minimum on the sides. Left: 56px cover, 14px title, 12px subdued artists.
+// Center: shuffle, previous, a 32px white play button, next, repeat, 16px
+// apart, and under them (8px down) the 4px progress bar with 50px time
+// labels on both sides. Right: lyrics and the volume slider.
+
+const SPOTIFY_BAR_HEIGHT: f64 = 72.0;
+const SPOTIFY_COVER: f64 = 56.0;
+const SPOTIFY_SMALL_BUTTON: f64 = 32.0;
+const SPOTIFY_SMALL_ICON: f64 = 16.0;
+
+/// The Spotify-layout bar, or psst's own when another theme is active.
+pub fn spotify_or_classic_bar(
+    classic: impl Widget<AppState> + 'static,
+    volume: impl Widget<AppState> + 'static,
+) -> impl Widget<AppState> {
+    let spotify = spotify_bar(volume);
+    druid::widget::Either::new(
+        |data: &AppState, _| data.config.theme == crate::data::Theme::Spotify,
+        spotify,
+        classic,
+    )
+}
+
+fn spotify_bar(volume: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
+    let left =
+        Maybe::or_empty(spotify_item_widget).lens(AppState::playback.then(Playback::now_playing));
+    let center = Either::new(
+        |playback: &Playback, _| playback.now_playing.is_some(),
+        spotify_controls(),
+        Empty,
+    )
+    .lens(AppState::playback);
+    let right = Flex::row()
+        .must_fill_main_axis(true)
+        .main_axis_alignment(druid::widget::MainAxisAlignment::End)
+        .with_child(
+            spotify_icon_button(&icons::MUSIC_NOTE)
+                .on_left_click(|ctx, _, _, _| ctx.submit_command(TOGGLE_LYRICS)),
+        )
+        .with_spacer(4.0)
+        .with_child(volume.fix_width(125.0))
+        .padding((0.0, 0.0, theme::grid(1.0), 0.0));
+    SpotifyBarLayout::new(left, center, right).fix_height(SPOTIFY_BAR_HEIGHT)
+}
+
+fn spotify_item_widget() -> impl Widget<NowPlaying> {
+    let title = PlayableMatcher::new()
+        .track(
+            Label::raw()
+                .with_line_break_mode(LineBreaking::Clip)
+                .with_font(theme::UI_FONT)
+                .with_text_size(14.0)
+                .lens(Track::name.in_arc()),
+        )
+        .episode(
+            Label::raw()
+                .with_line_break_mode(LineBreaking::Clip)
+                .with_font(theme::UI_FONT)
+                .with_text_size(14.0)
+                .lens(Episode::name.in_arc()),
+        )
+        .lens(NowPlaying::item);
+    let artists = PlayableMatcher::new()
+        .track(
+            Label::raw()
+                .with_line_break_mode(LineBreaking::Clip)
+                .with_text_size(12.0)
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .lens(Track::lens_artist_name().in_arc()),
+        )
+        .episode(
+            Label::raw()
+                .with_line_break_mode(LineBreaking::Clip)
+                .with_text_size(12.0)
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .lens(Episode::show.in_arc().then(ShowLink::name)),
+        )
+        .lens(NowPlaying::item);
+    let text = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .main_axis_alignment(druid::widget::MainAxisAlignment::Center)
+        .with_child(title)
+        .with_spacer(2.0)
+        .with_child(artists)
+        .on_click(|ctx, now_playing: &mut NowPlaying, _| {
+            ctx.submit_command(cmd::NAVIGATE.with(now_playing.origin.to_nav()));
+        })
+        .context_menu(|now_playing| match &now_playing.item {
+            Playable::Track(track) => {
+                track::track_menu(track, &now_playing.library, &now_playing.origin)
+            }
+            Playable::Episode(episode) => episode::episode_menu(episode, &now_playing.library),
+        });
+    Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_spacer(theme::grid(1.0))
+        .with_child(cover_widget(SPOTIFY_COVER))
+        .with_spacer(theme::grid(1.5))
+        .with_flex_child(text, 1.0)
+        .with_child(spotify_save_widget())
+        .expand_height()
+}
+
+/// The add/saved button beside the title.
+fn spotify_save_widget() -> impl Widget<NowPlaying> {
+    ViewSwitcher::new(
+        |now_playing: &NowPlaying, _| {
+            now_playing
+                .item
+                .track()
+                .filter(|_| now_playing.library.saved_tracks.is_resolved())
+                .map(|track| now_playing.library.contains_track(track))
+        },
+        |saved, _, _| match saved {
+            Some(saved) => {
+                let icon = if *saved {
+                    icons::CIRCLE_CHECK
+                        .scale((SPOTIFY_SMALL_ICON, SPOTIFY_SMALL_ICON))
+                        .with_color(theme::ACCENT)
+                } else {
+                    icons::CIRCLE_PLUS.scale((SPOTIFY_SMALL_ICON, SPOTIFY_SMALL_ICON))
+                };
+                icon.center()
+                    .fix_size(SPOTIFY_SMALL_BUTTON, SPOTIFY_SMALL_BUTTON)
+                    .link()
+                    .circle()
+                    .on_left_click(|ctx, _, now_playing: &mut NowPlaying, _| {
+                        let Some(track) = now_playing.item.track() else {
+                            return;
+                        };
+                        if now_playing.library.contains_track(track) {
+                            ctx.submit_command(library::UNSAVE_TRACK.with(track.id))
+                        } else {
+                            ctx.submit_command(library::SAVE_TRACK.with(track.clone()))
+                        }
+                    })
+                    .padding((0.0, 0.0, theme::grid(1.0), 0.0))
+                    .boxed()
+            }
+            None => Empty.boxed(),
+        },
+    )
+}
+
+fn spotify_controls() -> impl Widget<Playback> {
+    let shuffle = Either::new(
+        playing_dj,
+        Empty,
+        spotify_toggle(
+            &icons::PLAY_SHUFFLE,
+            |p: &Playback| p.queue_behavior == QueueBehavior::Random,
+            |p: &Playback| {
+                if p.queue_behavior == QueueBehavior::Random {
+                    QueueBehavior::Sequential
+                } else {
+                    QueueBehavior::Random
+                }
+            },
+        ),
+    );
+    let repeat = Either::new(
+        playing_dj,
+        dj_pick_widget(),
+        ViewSwitcher::new(
+            |p: &Playback, _| p.queue_behavior,
+            |behavior, _, _| {
+                let icon = if *behavior == QueueBehavior::LoopTrack {
+                    &icons::PLAY_LOOP_TRACK
+                } else {
+                    &icons::PLAY_LOOP_ALL
+                };
+                // Spotify cycles repeat off -> context -> track -> off.
+                spotify_toggle(
+                    icon,
+                    |p: &Playback| {
+                        matches!(
+                            p.queue_behavior,
+                            QueueBehavior::LoopAll | QueueBehavior::LoopTrack
+                        )
+                    },
+                    |p: &Playback| match p.queue_behavior {
+                        QueueBehavior::LoopAll => QueueBehavior::LoopTrack,
+                        QueueBehavior::LoopTrack => QueueBehavior::Sequential,
+                        _ => QueueBehavior::LoopAll,
+                    },
+                )
+                .boxed()
+            },
+        ),
+    );
+    let buttons = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_flex_child(
+            Flex::row()
+                .main_axis_alignment(druid::widget::MainAxisAlignment::End)
+                .must_fill_main_axis(true)
+                .with_child(shuffle)
+                .with_spacer(theme::grid(1.0))
+                .with_child(
+                    spotify_icon_button(&icons::SKIP_BACK)
+                        .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_PREVIOUS)),
+                ),
+            1.0,
+        )
+        .with_spacer(16.0)
+        .with_child(spotify_play_button())
+        .with_spacer(16.0)
+        .with_flex_child(
+            Flex::row()
+                .must_fill_main_axis(true)
+                .with_child(
+                    spotify_icon_button(&icons::SKIP_FORWARD)
+                        .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::PLAY_NEXT)),
+                )
+                .with_spacer(theme::grid(1.0))
+                .with_child(repeat),
+            1.0,
+        );
+    let time = |f: fn(&NowPlaying) -> Duration, align: druid::TextAlignment| {
+        Label::dynamic(move |np: &NowPlaying, _| utils::as_minutes_and_seconds(f(np)))
+            .with_text_size(12.0)
+            .with_text_color(theme::PLACEHOLDER_COLOR)
+            .with_text_alignment(align)
+            .fix_width(50.0)
+    };
+    let progress = Maybe::or_empty(move || {
+        Flex::row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(time(|np| np.progress, druid::TextAlignment::End))
+            .with_spacer(theme::grid(1.0))
+            .with_flex_child(SpotifyProgress, 1.0)
+            .with_spacer(theme::grid(1.0))
+            .with_child(time(|np| np.item.duration(), druid::TextAlignment::Start))
+    })
+    .lens(Playback::now_playing);
+    Flex::column()
+        .main_axis_alignment(druid::widget::MainAxisAlignment::Center)
+        .with_child(buttons)
+        .with_spacer(theme::grid(1.0))
+        .with_child(progress)
+        .expand_height()
+}
+
+/// A 32px round tertiary button with a 16px icon.
+fn spotify_icon_button<T: Data>(svg: &SvgIcon) -> impl Widget<T> {
+    svg.scale((SPOTIFY_SMALL_ICON, SPOTIFY_SMALL_ICON))
+        .center()
+        .fix_size(SPOTIFY_SMALL_BUTTON, SPOTIFY_SMALL_BUTTON)
+        .link()
+        .circle()
+}
+
+/// Shuffle or repeat: subdued when off, green with Spotify's 4px dot when on.
+fn spotify_toggle(
+    svg: &SvgIcon,
+    is_on: fn(&Playback) -> bool,
+    next: fn(&Playback) -> QueueBehavior,
+) -> impl Widget<Playback> {
+    let off = svg.scale((SPOTIFY_SMALL_ICON, SPOTIFY_SMALL_ICON));
+    let on = svg
+        .scale((SPOTIFY_SMALL_ICON, SPOTIFY_SMALL_ICON))
+        .with_color(theme::ACCENT);
+    Either::new(
+        move |p: &Playback, _| is_on(p),
+        Flex::column().with_child(on).with_spacer(3.0).with_child(
+            druid::widget::Painter::new(|ctx, _: &Playback, env| {
+                let r = ctx.size().to_rect();
+                ctx.fill(
+                    druid::kurbo::Circle::new(r.center(), 2.0),
+                    &env.get(theme::ACCENT),
+                );
+            })
+            .fix_size(4.0, 4.0),
+        ),
+        off,
+    )
+    .center()
+    .fix_size(SPOTIFY_SMALL_BUTTON, SPOTIFY_SMALL_BUTTON)
+    .link()
+    .circle()
+    .on_left_click(move |ctx, _, p: &mut Playback, _| {
+        ctx.submit_command(cmd::PLAY_QUEUE_BEHAVIOR.with(next(p)));
+    })
+}
+
+/// `ButtonPrimary iconOnly size:"small"`, `colorSet:"invertedLight"`: a 32px
+/// white circle with a black icon.
+fn spotify_play_button() -> impl Widget<Playback> {
+    ViewSwitcher::new(
+        |playback: &Playback, _| playback.state,
+        |state, _, _| {
+            let (icon, command) = match state {
+                PlaybackState::Playing => (&icons::PAUSE, cmd::PLAY_PAUSE),
+                PlaybackState::Loading => (&icons::PAUSE, cmd::PLAY_STOP),
+                _ => (&icons::PLAY, cmd::PLAY_RESUME),
+            };
+            icon.scale((20.0, 20.0))
+                .with_color(theme::PLAY_BUTTON_FG)
+                .center()
+                .fix_size(SPOTIFY_SMALL_BUTTON, SPOTIFY_SMALL_BUTTON)
+                .link()
+                .circle()
+                .on_left_click(move |ctx, _, _, _| ctx.submit_command(command))
+                .env_scope(|env, _| {
+                    env.set(theme::LINK_COLD_COLOR, env.get(theme::PLAY_BUTTON_BG));
+                    env.set(theme::LINK_HOT_COLOR, env.get(theme::PLAY_BUTTON_BG_HOT));
+                    env.set(theme::LINK_ACTIVE_COLOR, env.get(theme::PLAY_BUTTON_BG_HOT));
+                })
+                .boxed()
+        },
+    )
+}
+
+/// Spotify's 4px pill progress bar: `#ffffff4d` track, white fill that turns
+/// green on hover, a 12px white thumb on hover, and a 12px hit area.
+struct SpotifyProgress;
+
+impl Widget<NowPlaying> for SpotifyProgress {
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event, _data: &mut NowPlaying, _env: &Env) {
+        match event {
+            Event::MouseMove(_) => ctx.set_cursor(&Cursor::Pointer),
+            Event::MouseDown(mouse) if mouse.button == MouseButton::Left => ctx.set_active(true),
+            Event::MouseUp(mouse) if ctx.is_active() && mouse.button == MouseButton::Left => {
+                if ctx.is_hot() {
+                    let fraction = (mouse.pos.x / ctx.size().width).clamp(0.0, 1.0);
+                    ctx.submit_command(cmd::PLAY_SEEK.with(fraction));
+                }
+                ctx.set_active(false);
+            }
+            _ => {}
+        }
+    }
+
+    fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, _: &NowPlaying, _: &Env) {
+        if let LifeCycle::HotChanged(_) = event {
+            ctx.request_paint();
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx, old: &NowPlaying, data: &NowPlaying, _: &Env) {
+        if !old.same(data) {
+            ctx.request_paint();
+        }
+    }
+
+    fn layout(&mut self, _: &mut LayoutCtx, bc: &BoxConstraints, _: &NowPlaying, _: &Env) -> Size {
+        Size::new(bc.max().width, 12.0)
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx, data: &NowPlaying, env: &Env) {
+        let size = ctx.size();
+        let total = data.item.duration().as_secs_f64();
+        let fraction = if total > 0.0 {
+            (data.progress.as_secs_f64() / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let y = size.height / 2.0;
+        let track = Rect::new(0.0, y - 2.0, size.width, y + 2.0).to_rounded_rect(2.0);
+        ctx.fill(track, &Color::rgba8(0xff, 0xff, 0xff, 0x4d));
+        let filled = Rect::new(0.0, y - 2.0, size.width * fraction, y + 2.0).to_rounded_rect(2.0);
+        let hot = ctx.is_hot() || ctx.is_active();
+        let fill = if hot {
+            env.get(theme::ACCENT)
+        } else {
+            env.get(theme::SEEK_ELAPSED)
+        };
+        ctx.fill(filled, &fill);
+        if hot {
+            let thumb = druid::kurbo::Circle::new((size.width * fraction, y), 6.0);
+            ctx.fill(thumb, &Color::WHITE);
+        }
+    }
+}
+
+/// Three columns: 30% / 40% (max 722px) / 30%, sides at least 180px, the
+/// center column centered in the bar.
+struct SpotifyBarLayout<L, C, R> {
+    left: WidgetPod<AppState, L>,
+    center: WidgetPod<AppState, C>,
+    right: WidgetPod<AppState, R>,
+}
+
+impl<L, C, R> SpotifyBarLayout<L, C, R>
+where
+    L: Widget<AppState>,
+    C: Widget<AppState>,
+    R: Widget<AppState>,
+{
+    fn new(left: L, center: C, right: R) -> Self {
+        Self {
+            left: WidgetPod::new(left),
+            center: WidgetPod::new(center),
+            right: WidgetPod::new(right),
+        }
+    }
+}
+
+impl<L, C, R> Widget<AppState> for SpotifyBarLayout<L, C, R>
+where
+    L: Widget<AppState>,
+    C: Widget<AppState>,
+    R: Widget<AppState>,
+{
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut AppState, env: &Env) {
+        self.left.event(ctx, event, data, env);
+        self.center.event(ctx, event, data, env);
+        self.right.event(ctx, event, data, env);
+    }
+
+    fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, data: &AppState, env: &Env) {
+        self.left.lifecycle(ctx, event, data, env);
+        self.center.lifecycle(ctx, event, data, env);
+        self.right.lifecycle(ctx, event, data, env);
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx, _old: &AppState, data: &AppState, env: &Env) {
+        self.left.update(ctx, data, env);
+        self.center.update(ctx, data, env);
+        self.right.update(ctx, data, env);
+    }
+
+    fn layout(
+        &mut self,
+        ctx: &mut LayoutCtx,
+        bc: &BoxConstraints,
+        data: &AppState,
+        env: &Env,
+    ) -> Size {
+        let size = Size::new(bc.max().width, SPOTIFY_BAR_HEIGHT);
+        let side = (size.width * 0.3).max(180.0);
+        let center = (size.width - side * 2.0).clamp(0.0, 722.0);
+        let side = (size.width - center) / 2.0;
+        let tight = |w: f64| BoxConstraints::tight(Size::new(w.max(0.0), size.height));
+        self.left.layout(ctx, &tight(side), data, env);
+        self.center.layout(ctx, &tight(center), data, env);
+        self.right.layout(ctx, &tight(side), data, env);
+        self.left.set_origin(ctx, Point::ORIGIN);
+        self.center.set_origin(ctx, Point::new(side, 0.0));
+        self.right.set_origin(ctx, Point::new(side + center, 0.0));
+        size
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx, data: &AppState, env: &Env) {
+        self.left.paint(ctx, data, env);
+        self.center.paint(ctx, data, env);
+        self.right.paint(ctx, data, env);
+    }
 }

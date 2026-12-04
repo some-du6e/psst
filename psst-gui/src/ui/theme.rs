@@ -52,6 +52,11 @@ pub const CARD_TITLE_FONT: Key<FontDescriptor> = Key::new("app.card-title-font")
 
 /// Root layout: black space between rounded panels in the Spotify theme,
 /// zero (the classic flat layout) in Light and Dark.
+/// True under the Spotify theme, for widgets whose structure (not only
+/// colors) follows Spotify's desktop layout.
+pub const SPOTIFY_LAYOUT: Key<bool> = Key::new("app.spotify-layout");
+/// Spotify's accent green, for the few places that use it directly.
+pub const ACCENT: Key<Color> = Key::new("app.accent");
 pub const PANEL_GAP: Key<f64> = Key::new("app.panel-gap");
 pub const PANEL_RADIUS: Key<RoundedRectRadii> = Key::new("app.panel-radius");
 pub const ROOT_INSETS: Key<Insets> = Key::new("app.root-insets");
@@ -187,6 +192,8 @@ pub fn setup(env: &mut Env, state: &AppState) {
     env.set(SEEK_REMAINING, env.get(GREY_600));
     env.set(SEEK_REMAINING_HOT, env.get(GREY_500));
 
+    env.set(SPOTIFY_LAYOUT, false);
+    env.set(ACCENT, env.get(PRIMARY_DARK));
     if state.config.theme == Theme::Spotify {
         setup_spotify_layout(env);
     }
@@ -306,6 +313,8 @@ fn setup_spotify_theme(env: &mut Env) {
 
 /// Applied after the shared setup, so it can override the derived keys.
 fn setup_spotify_layout(env: &mut Env) {
+    env.set(SPOTIFY_LAYOUT, true);
+    env.set(ACCENT, SPOTIFY_GREEN);
     env.set(WINDOW_BACKGROUND_COLOR, SPOTIFY_WINDOW);
     env.set(ICON_COLOR, SPOTIFY_TEXT_SUBDUED);
 
