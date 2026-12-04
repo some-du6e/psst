@@ -213,7 +213,7 @@ fn player_widget() -> impl Widget<Playback> {
         )
         .with_default_spacer()
         .with_child(dj_pick_widget())
-        .with_child(queue_behavior_widget())
+        .with_child(Either::new(playing_dj, Empty, queue_behavior_widget()))
         .with_default_spacer()
         .with_child(Maybe::or_empty(durations_widget).lens(Playback::now_playing))
         .with_child(
@@ -227,14 +227,16 @@ fn player_widget() -> impl Widget<Playback> {
 }
 
 /// Spotify DJ's "Let DJ pick": while DJ plays, move on to a new set.
+fn playing_dj(playback: &Playback, _: &Env) -> bool {
+    playback
+        .now_playing
+        .as_ref()
+        .is_some_and(|np| matches!(np.origin, PlaybackOrigin::Dj))
+}
+
 fn dj_pick_widget() -> impl Widget<Playback> {
     Either::new(
-        |playback: &Playback, _| {
-            playback
-                .now_playing
-                .as_ref()
-                .is_some_and(|np| matches!(np.origin, PlaybackOrigin::Dj))
-        },
+        playing_dj,
         Label::new("Let DJ pick")
             .with_text_size(theme::TEXT_SIZE_SMALL)
             .padding((theme::grid(1.0), theme::grid(0.5)))
