@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <io.h>
 #include <memory>
@@ -217,8 +218,9 @@ namespace ff {
   F(avio_alloc_context)                                                        \
   F(av_malloc)                                                                 \
   F(av_freep)                                                                  \
-  F(avio_context_free) F(avformat_open_input) F(avformat_close_input)          \
-      F(av_read_frame) F(av_packet_alloc) F(av_packet_unref) F(av_packet_free) \
+  F(avio_context_free)                                                         \
+  F(avformat_open_input) F(avformat_close_input) F(av_read_frame)              \
+      F(av_packet_alloc) F(av_packet_unref) F(av_packet_free)                  \
           F(av_packet_get_side_data) F(av_packet_make_writable)                \
               F(avcodec_find_decoder) F(avcodec_alloc_context3)                \
                   F(avcodec_parameters_to_context) F(avcodec_open2)            \
@@ -329,10 +331,7 @@ struct MediaInput {
   }
 };
 
-void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
-                  bool emit_pcm) {
-  ff::Load();
-  MediaInput input(bytes);
+void OpenMedia(MediaInput &input) {
   auto *buffer = static_cast<uint8_t *>(ff::av_malloc(32768));
   if (!buffer)
     throw std::runtime_error("media buffer allocation failed");
@@ -349,6 +348,49 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
   input.format->flags |= AVFMT_FLAG_CUSTOM_IO;
   if (ff::avformat_open_input(&input.format, nullptr, nullptr, nullptr) < 0)
     throw std::runtime_error("encrypted MP4 demux failed");
+}
+
+int InspectSample(const wchar_t *path) {
+  try {
+    auto size = std::filesystem::file_size(path);
+    if (!size || size > 1024 * 1024)
+      throw std::runtime_error("fixture exceeds bound");
+    std::ifstream file(std::filesystem::path(path), std::ios::binary);
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    if (!file.read(reinterpret_cast<char *>(bytes.data()), bytes.size()))
+      throw std::runtime_error("fixture read failed");
+    ff::Load();
+    MediaInput input(bytes);
+    OpenMedia(input);
+    input.packet = ff::av_packet_alloc();
+    if (!input.packet)
+      throw std::runtime_error("fixture packet allocation failed");
+    unsigned packets = 0, encrypted = 0;
+    while (packets < 512 &&
+           ff::av_read_frame(input.format, input.packet) >= 0) {
+      ++packets;
+      size_t side_size = 0;
+      if (ff::av_packet_get_side_data(input.packet, AV_PKT_DATA_ENCRYPTION_INFO,
+                                      &side_size))
+        ++encrypted;
+      ff::av_packet_unref(input.packet);
+    }
+    fprintf(stderr, "synthetic CENC fixture: packets=%u encrypted=%u\n",
+            packets, encrypted);
+    if (!packets || !encrypted)
+      throw std::runtime_error("fixture produced no encrypted packets");
+    return 0;
+  } catch (const std::exception &error) {
+    fprintf(stderr, "synthetic CENC fixture failed: %s\n", error.what());
+    return 1;
+  }
+}
+
+void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
+                  bool emit_pcm) {
+  ff::Load();
+  MediaInput input(bytes);
+  OpenMedia(input);
   int stream = -1;
   for (unsigned i = 0; i < input.format->nb_streams; ++i)
     if (input.format->streams[i]->codecpar->codec_id == AV_CODEC_ID_AAC) {
@@ -478,6 +520,8 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && wcscmp(argv[1], L"--inspect-fixture") == 0)
+    return InspectSample(argv[2]);
   if (argc != 2 && (argc != 3 || (wcscmp(argv[2], L"--decode-sample") != 0 &&
                                   wcscmp(argv[2], L"--decode-pcm") != 0))) {
     fprintf(stderr, "expected absolute CDM DLL path\n");
