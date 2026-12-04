@@ -1,8 +1,9 @@
-//! Compare the pinned reference authentication stack without modifying saved credentials.
+//! Compare license authorization using the pinned reference authentication stack.
 use std::{
     env,
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+    path::Path,
     time::Duration,
 };
 
@@ -16,29 +17,103 @@ use psst_core::{
     connection::Credentials,
     item_id::{ItemId, ItemIdType},
     metadata::{Fetch, ToMediaPath},
+    oauth::{refresh_webapi_token, WebApiToken},
     session::{SessionConfig, SessionService},
 };
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Config {
     credentials: Credentials,
+    webapi_client_id: Option<String>,
+    webapi_token: Option<WebApiToken>,
+}
+
+fn webapi_token(config: &Config, path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let saved = config
+        .webapi_token
+        .as_ref()
+        .ok_or("no saved Web API token")?;
+    if !saved.is_expired() {
+        return Ok(saved.access_token.clone());
+    }
+    let refresh = saved
+        .refresh_token
+        .as_deref()
+        .ok_or("no saved refresh token")?;
+    let client_id = config
+        .webapi_client_id
+        .as_deref()
+        .ok_or("no Web API client ID")?;
+    let refreshed =
+        refresh_webapi_token(client_id, refresh).map_err(|_| "saved OAuth token refresh failed")?;
+    // Preserve other configuration fields and any concurrent credential update.
+    let mut latest: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
+    if latest["webapi_token"]["refresh_token"].as_str() != Some(refresh) {
+        return Err("saved credentials changed during refresh".into());
+    }
+    latest["webapi_token"] = serde_json::to_value(&refreshed)?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or("no config directory")?)?;
+    serde_json::to_writer_pretty(&mut temporary, &latest)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    println!("reference probe: saved OAuth token refreshed");
+    Ok(refreshed.access_token)
+}
+
+async fn verify_account(
+    session: &reference::session::Session,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = http::Request::builder()
+        .uri("https://api.spotify.com/v1/me")
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(bytes::Bytes::new())?;
+    let mut response = session.http_client().request_fut(request)?.await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OAuth account verification returned HTTP {}",
+            response.status()
+        )
+        .into());
+    }
+    let mut body = Vec::new();
+    while let Some(frame) = response.body_mut().frame().await {
+        if let Some(data) = frame?.data_ref() {
+            if body.len() + data.len() > 65536 {
+                return Err("OAuth profile exceeds bound".into());
+            }
+            body.extend_from_slice(data);
+        }
+    }
+    let profile: serde_json::Value = serde_json::from_slice(&body)?;
+    if profile["id"].as_str() != Some(session.username().as_str()) {
+        return Err("OAuth token belongs to a different account".into());
+    }
+    println!("reference probe: OAuth token verified for the same account");
+    Ok(())
 }
 
 async fn bearer_license(
     session: &reference::session::Session,
     endpoint: &str,
     body: &[u8],
+    override_token: Option<&str>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let token = session.login5().auth_token().await?;
+    let authorization = if let Some(token) = override_token {
+        verify_account(session, token).await?;
+        format!("Bearer {token}")
+    } else {
+        let token = session.login5().auth_token().await?;
+        format!("{} {}", token.token_type, token.access_token)
+    };
     let base = session.spclient().base_url().await?;
     let request = http::Request::builder()
         .method(http::Method::POST)
         .uri(format!("{base}{endpoint}"))
-        .header(
-            http::header::AUTHORIZATION,
-            format!("{} {}", token.token_type, token.access_token),
-        )
+        .header(http::header::AUTHORIZATION, authorization)
         .header(http::header::CONTENT_TYPE, "application/x-protobuf")
         .header(http::header::CONTENT_LENGTH, body.len())
         .header(http::header::ACCEPT, "*/*")
@@ -83,23 +158,45 @@ async fn bearer_license(
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
     if args.len() < 3
-        || args.len() > 5
-        || args
-            .iter()
-            .skip(3)
-            .any(|arg| !matches!(arg.to_str(), Some("--v2-compat" | "--bearer-only")))
+        || args.len() > 6
+        || args.iter().skip(3).any(|arg| {
+            !matches!(
+                arg.to_str(),
+                Some("--v2-compat" | "--bearer-only" | "--webapi-token")
+            )
+        })
     {
-        return Err("expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only]".into());
+        return Err(
+            "expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only] [--webapi-token]"
+                .into(),
+        );
     }
     let v2_compat = args
         .iter()
         .skip(3)
         .any(|arg| arg.to_str() == Some("--v2-compat"));
-    let bearer_only = args
+    let use_webapi = args
         .iter()
         .skip(3)
-        .any(|arg| arg.to_str() == Some("--bearer-only"));
+        .any(|arg| arg.to_str() == Some("--webapi-token"));
+    let bearer_only = use_webapi
+        || args
+            .iter()
+            .skip(3)
+            .any(|arg| arg.to_str() == Some("--bearer-only"));
     let config: Config = serde_json::from_reader(File::open(&args[1])?)?;
+    let oauth_token = if use_webapi {
+        let saved_config = config.clone();
+        let config_path = args[1].clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                webapi_token(&saved_config, Path::new(&config_path)).map_err(|err| err.to_string())
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
     let id = args[2]
         .to_str()
         .and_then(|id| ItemId::from_base62(id, ItemIdType::Track))
@@ -158,7 +255,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let response: Result<Vec<u8>, Box<dyn std::error::Error>> = if bearer_only {
         tokio::time::timeout(
             Duration::from_secs(30),
-            bearer_license(&session, &endpoint, &body),
+            bearer_license(&session, &endpoint, &body, oauth_token.as_deref()),
         )
         .await?
     } else {
