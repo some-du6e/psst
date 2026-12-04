@@ -223,10 +223,11 @@ namespace ff {
   F(avformat_close_input)                                                      \
   F(av_read_frame)                                                             \
   F(av_packet_alloc)                                                           \
-  F(av_packet_unref) F(av_packet_free) F(av_packet_get_side_data)              \
-      F(av_packet_make_writable) F(avcodec_find_decoder)                       \
-          F(avcodec_alloc_context3) F(avcodec_parameters_to_context)           \
-              F(avcodec_open2) F(avcodec_send_packet) F(avcodec_receive_frame) \
+  F(av_packet_unref)                                                           \
+  F(av_packet_free) F(av_packet_get_side_data) F(av_packet_make_writable)      \
+      F(avcodec_find_decoder) F(avcodec_alloc_context3)                        \
+          F(avcodec_parameters_to_context) F(avcodec_open2)                    \
+              F(avcodec_send_packet) F(avcodec_receive_frame)                  \
                   F(av_frame_alloc) F(av_frame_unref) F(av_frame_free)         \
                       F(avcodec_free_context)                                  \
                           F(av_encryption_info_get_side_data)                  \
@@ -629,6 +630,8 @@ int wmain(int argc, wchar_t **argv) {
       wchar_t requested[8] = {};
       DWORD requested_length =
           GetEnvironmentVariableW(L"PSST_CDM_INTERFACE", requested, 8);
+      if (requested_length >= 8)
+        throw std::runtime_error("requested CDM interface exceeds bound");
       if (requested_length && wcscmp(requested, L"11") != 0 &&
           wcscmp(requested, L"12") != 0)
         throw std::runtime_error("unsupported requested CDM interface");
