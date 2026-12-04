@@ -25,6 +25,8 @@ jobs:
         run: cl /std:c++17 /EHsc /W4 /O2 native\widevine\probe.cpp /Fe:psst-widevine-probe.exe
       - name: Build comparison probe
         run: cargo build --release --manifest-path native/reference-probe/Cargo.toml
+      - name: Test native license probe metadata selection
+        run: cargo test --release --manifest-path native/reference-probe/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: original-backend-probe-windows

@@ -84,6 +84,36 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn metadata_files<'a>(
+    metadata: &'a serde_json::Value,
+    country: &str,
+) -> Vec<&'a serde_json::Value> {
+    let allowed = |track: &serde_json::Value| {
+        track["restriction"].as_array().is_none_or(|restrictions| {
+            restrictions.iter().all(|restriction| {
+                let contains_country = |countries: &str| {
+                    countries
+                        .as_bytes()
+                        .chunks_exact(2)
+                        .any(|code| code == country.as_bytes())
+                };
+                if let Some(countries) = restriction["countries_allowed"].as_str() {
+                    country.len() == 2 && contains_country(countries)
+                } else if let Some(countries) = restriction["countries_forbidden"].as_str() {
+                    country.len() == 2 && !contains_country(countries)
+                } else {
+                    true
+                }
+            })
+        })
+    };
+    std::iter::once(metadata)
+        .chain(metadata["alternative"].as_array().into_iter().flatten())
+        .filter(|track| allowed(track))
+        .flat_map(|track| track["file"].as_array().into_iter().flatten())
+        .collect()
+}
+
 async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>> {
     let id = psst_core::item_id::ItemId::from_raw(
         track.gid.as_deref().ok_or("track ID is missing")?,
@@ -109,9 +139,18 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
         return Err("modern metadata exceeds bound".into());
     }
     let metadata: serde_json::Value = serde_json::from_slice(&response)?;
-    let files = metadata["file"]
-        .as_array()
-        .ok_or("version 4 metadata has no files")?;
+    let fields: Vec<_> = metadata
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.keys())
+        .collect();
+    println!("native Widevine probe: version 4 metadata fields={fields:?}");
+    let files = metadata_files(&metadata, &session.country());
+    if files.is_empty() {
+        return Err(
+            "version 4 metadata has no region-allowed files, including alternatives".into(),
+        );
+    }
     let formats: Vec<_> = files
         .iter()
         .filter_map(|file| file["format"].as_str())
@@ -136,6 +175,34 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::metadata_files;
+    use serde_json::json;
+
+    #[test]
+    fn alternative_files_follow_region_restrictions() {
+        let metadata = json!({"alternative": [
+            {"restriction": [{"countries_allowed": "USCA"}], "file": [{"file_id": "allowed"}]},
+            {"restriction": [{"countries_forbidden": "USCA"}], "file": [{"file_id": "forbidden"}]}
+        ]});
+        let us = metadata_files(&metadata, "US");
+        assert_eq!(us.len(), 1);
+        assert_eq!(us[0]["file_id"], "allowed");
+        let gb = metadata_files(&metadata, "GB");
+        assert_eq!(gb.len(), 1);
+        assert_eq!(gb[0]["file_id"], "forbidden");
+        assert!(metadata_files(&metadata, "").is_empty());
+    }
+
+    #[test]
+    fn unrestricted_root_files_and_empty_responses_are_supported() {
+        let metadata = json!({"file": [{"file_id": "root"}]});
+        assert_eq!(metadata_files(&metadata, "US")[0]["file_id"], "root");
+        assert!(metadata_files(&json!({}), "US").is_empty());
+    }
 }
 
 pub async fn run(session: &Session, track: &Track) -> Result<()> {
