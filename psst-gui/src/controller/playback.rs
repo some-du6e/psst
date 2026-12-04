@@ -640,6 +640,11 @@ where
                     Ok(page) if !page.tracks.is_empty() => {
                         self.dj_next = page.next.clone();
                         if *start {
+                            // DJ is a radio: its order is the order it talks
+                            // in, so loop and shuffle stay off while it plays,
+                            // as in the Spotify apps. The saved choice comes
+                            // back with the next ordinary queue.
+                            self.set_queue_behavior(QueueBehavior::Sequential);
                             data.playback.queue = page
                                 .tracks
                                 .iter()
@@ -659,7 +664,9 @@ where
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_TRACKS) => {
-                self.dj_next = None;
+                if self.dj_next.take().is_some() || self.dj_active(data) {
+                    self.set_queue_behavior(data.playback.queue_behavior);
+                }
                 let payload = cmd.get_unchecked(cmd::PLAY_TRACKS);
                 data.playback.queue = payload
                     .items
@@ -701,6 +708,10 @@ where
 
                 self.add_to_queue(item);
                 data.add_queued_entry(entry.clone());
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::PLAY_QUEUE_BEHAVIOR) && self.dj_active(data) => {
+                // Ignored during DJ, whose button is hidden anyway.
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_QUEUE_BEHAVIOR) => {
