@@ -222,16 +222,15 @@ namespace ff {
   F(avformat_open_input)                                                       \
   F(avformat_close_input)                                                      \
   F(av_read_frame)                                                             \
-  F(av_packet_alloc) F(av_packet_unref) F(av_packet_free)                      \
-      F(av_packet_get_side_data) F(av_packet_make_writable)                    \
-          F(avcodec_find_decoder) F(avcodec_alloc_context3)                    \
-              F(avcodec_parameters_to_context) F(avcodec_open2)                \
-                  F(avcodec_send_packet) F(avcodec_receive_frame)              \
-                      F(av_frame_alloc) F(av_frame_unref) F(av_frame_free)     \
-                          F(avcodec_free_context)                              \
-                              F(av_encryption_info_get_side_data)              \
-                                  F(av_encryption_info_free)                   \
-                                      F(av_log_set_level)
+  F(av_packet_alloc)                                                           \
+  F(av_packet_unref) F(av_packet_free) F(av_packet_get_side_data)              \
+      F(av_packet_make_writable) F(avcodec_find_decoder)                       \
+          F(avcodec_alloc_context3) F(avcodec_parameters_to_context)           \
+              F(avcodec_open2) F(avcodec_send_packet) F(avcodec_receive_frame) \
+                  F(av_frame_alloc) F(av_frame_unref) F(av_frame_free)         \
+                      F(avcodec_free_context)                                  \
+                          F(av_encryption_info_get_side_data)                  \
+                              F(av_encryption_info_free) F(av_log_set_level)
 #define FF_DECLARE(name) decltype(&::name) name = nullptr;
 FF_API_LIST(FF_DECLARE)
 #undef FF_DECLARE
@@ -520,6 +519,19 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
       }
       if (ff::av_packet_make_writable(input.packet) < 0)
         throw std::runtime_error("packet allocation failed");
+      if (!decrypted && protected_bytes) {
+        size_t changed = 0, nonzero = 0;
+        for (uint32_t i = 0; i < block.buffer->Size(); ++i) {
+          changed += input.packet->data[i] != block.buffer->Data()[i];
+          nonzero += block.buffer->Data()[i] != 0;
+        }
+        fprintf(
+            stderr,
+            "native CDM: protected sample bytes=%u changed=%zu nonzero=%zu\n",
+            block.buffer->Size(), changed, nonzero);
+        if (!changed)
+          throw std::runtime_error("CDM returned encrypted sample unchanged");
+      }
       memcpy(input.packet->data, block.buffer->Data(), block.buffer->Size());
       if (protected_bytes)
         ++decrypted;
@@ -614,13 +626,21 @@ int wmain(int argc, wchar_t **argv) {
     try {
       Host host;
       constexpr char key_system[] = "com.widevine.alpha";
-      host.v12 = static_cast<cdm::ContentDecryptionModule_12 *>(
-          create(12, key_system, sizeof(key_system) - 1, GetHost, &host));
-      if (!host.v12)
+      wchar_t requested[8] = {};
+      DWORD requested_length =
+          GetEnvironmentVariableW(L"PSST_CDM_INTERFACE", requested, 8);
+      if (requested_length && wcscmp(requested, L"11") != 0 &&
+          wcscmp(requested, L"12") != 0)
+        throw std::runtime_error("unsupported requested CDM interface");
+      if (!requested_length || wcscmp(requested, L"11") == 0)
         host.v11 = static_cast<cdm::ContentDecryptionModule_11 *>(
             create(11, key_system, sizeof(key_system) - 1, GetHost, &host));
+      if ((!requested_length && !host.v11) || wcscmp(requested, L"12") == 0)
+        host.v12 = static_cast<cdm::ContentDecryptionModule_12 *>(
+            create(12, key_system, sizeof(key_system) - 1, GetHost, &host));
       if (!host.v12 && !host.v11)
         throw std::runtime_error("CDM interface 11/12 unavailable");
+      fprintf(stderr, "native CDM: interface=%d\n", host.v11 ? 11 : 12);
       host.Call([](auto *module) { module->Initialize(false, false, false); });
       host.Wait([&] { return host.initialized; });
       fprintf(stderr, "native CDM: initialized temporary session host\n");
