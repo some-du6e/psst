@@ -26,8 +26,9 @@ struct Config {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
-    if args.len() != 3 {
-        return Err("expected CONFIG_PATH TRACK_BASE62_ID".into());
+    let v2_compat = args.get(3).and_then(|arg| arg.to_str()) == Some("--v2-compat");
+    if args.len() != 3 && !(args.len() == 4 && v2_compat) {
+        return Err("expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat]".into());
     }
     let config: Config = serde_json::from_reader(File::open(&args[1])?)?;
     let id = args[2]
@@ -58,13 +59,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path = track.to_media_path(320).ok_or("no audio file")?;
     let helper_path = Decoder::installed_path().ok_or("decoder helper is missing")?;
     let mut decoder = Decoder::start(&helper_path)?;
-    let (version, token) = decoder.configuration()?;
+    let (mut version, mut token) = decoder.configuration()?;
+    if v2_compat {
+        // Public v2 challenge from the independently documented desktop protocol.
+        // This probes protocol compatibility only; the v5 helper cannot consume a v2 license.
+        version = 2;
+        token = [
+            0x01, 0xe1, 0x32, 0xca, 0xe5, 0x27, 0xbd, 0x21, 0x62, 0x0e, 0x82, 0x2f, 0x58, 0x51,
+            0x49, 0x32,
+        ];
+    }
     // Leave the reference's client identity, token acquisition and HTTP implementation intact.
     let reference_config = reference::config::SessionConfig::default();
     let session = reference::session::Session::new(reference_config, None);
     println!("reference probe: connecting using original backend authentication");
     tokio::time::timeout(Duration::from_secs(30), session.connect(credentials, false)).await??;
-    println!("reference probe: authenticated; requesting the same file license");
+    println!("reference probe: authenticated; requesting file license version {version}");
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -76,11 +86,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let endpoint = format!("/playplay/v1/key/{}", path.file_id.to_base16());
     let spclient = session.spclient();
-    let license = tokio::time::timeout(
+    let response = tokio::time::timeout(
         Duration::from_secs(30),
         spclient.request(&http::Method::POST, &endpoint, Some(headers), Some(&body)),
     )
-    .await??;
+    .await?;
+    println!(
+        "reference probe: account_tier={}, catalogue={}",
+        session
+            .get_user_attribute("type")
+            .as_deref()
+            .unwrap_or("not received"),
+        session
+            .get_user_attribute("catalogue")
+            .as_deref()
+            .unwrap_or("not received"),
+    );
+    let license = response?;
+    if v2_compat {
+        if license.len() < 18 || license[..2] != [10, 16] {
+            return Err("v2 endpoint returned an unexpected license shape".into());
+        }
+        println!("reference probe: v2 license returned; decryption not tested in this mode");
+        session.shutdown();
+        native.shutdown();
+        return Ok(());
+    }
     decoder.set_license(&license)?;
     println!("reference probe: license accepted by decoder");
     let cdn = Cdn::new(native.clone(), None)?;
