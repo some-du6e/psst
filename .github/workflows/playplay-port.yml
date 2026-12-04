@@ -4,6 +4,12 @@ on:
   workflow_dispatch:
   push:
     branches: [native-playplay-port]
+    paths:
+      - 'psst-core/**'
+      - 'psst-gui/**'
+      - 'Cargo.*'
+      - 'native/playplay/**'
+      - '.github/workflows/playplay-port.yml'
 
 permissions:
   contents: read

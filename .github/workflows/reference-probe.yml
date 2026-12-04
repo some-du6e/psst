@@ -1,0 +1,29 @@
+name: Original backend comparison probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-playplay-port]
+    paths:
+      - 'native/reference-probe/**'
+      - '.github/workflows/reference-probe.yml'
+permissions:
+  contents: read
+jobs:
+  reference-probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/reference-probe -> target
+      - name: Check formatting
+        run: cargo fmt --manifest-path native/reference-probe/Cargo.toml -- --check
+      - name: Build comparison probe
+        run: cargo build --release --manifest-path native/reference-probe/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-backend-probe-windows
+          path: |
+            native/reference-probe/target/release/reference-probe.exe
+            native/reference-probe/Cargo.lock
+          retention-days: 7
