@@ -221,7 +221,8 @@ namespace ff {
   F(avio_context_free)                                                         \
   F(avformat_open_input)                                                       \
   F(avformat_close_input)                                                      \
-  F(av_read_frame) F(av_packet_alloc) F(av_packet_unref) F(av_packet_free)     \
+  F(av_read_frame)                                                             \
+  F(av_packet_alloc) F(av_packet_unref) F(av_packet_free)                      \
       F(av_packet_get_side_data) F(av_packet_make_writable)                    \
           F(avcodec_find_decoder) F(avcodec_alloc_context3)                    \
               F(avcodec_parameters_to_context) F(avcodec_open2)                \
@@ -351,6 +352,28 @@ void OpenMedia(MediaInput &input) {
     throw std::runtime_error("encrypted MP4 demux failed");
 }
 
+std::vector<cdm::SubsampleEntry> CencSubsamples(const AVEncryptionInfo &info,
+                                                uint32_t packet_size) {
+  if (info.subsample_count > 1024)
+    throw std::runtime_error("CENC subsample count exceeds bound");
+  std::vector<cdm::SubsampleEntry> entries;
+  if (info.subsample_count == 0) {
+    // FFmpeg uses an empty list for whole-sample encryption; the CDM needs its
+    // range.
+    entries.push_back({0, packet_size});
+  } else {
+    for (uint32_t i = 0; i < info.subsample_count; ++i)
+      entries.push_back({info.subsamples[i].bytes_of_clear_data,
+                         info.subsamples[i].bytes_of_protected_data});
+  }
+  uint64_t bytes = 0;
+  for (const auto &entry : entries)
+    bytes += uint64_t(entry.clear_bytes) + entry.cipher_bytes;
+  if (bytes != packet_size)
+    throw std::runtime_error("CENC subsample ranges do not cover packet");
+  return entries;
+}
+
 int InspectSample(const wchar_t *path) {
   try {
     auto size = std::filesystem::file_size(path);
@@ -371,9 +394,22 @@ int InspectSample(const wchar_t *path) {
            ff::av_read_frame(input.format, input.packet) >= 0) {
       ++packets;
       size_t side_size = 0;
-      if (ff::av_packet_get_side_data(input.packet, AV_PKT_DATA_ENCRYPTION_INFO,
-                                      &side_size))
+      if (const auto *side = ff::av_packet_get_side_data(
+              input.packet, AV_PKT_DATA_ENCRYPTION_INFO, &side_size)) {
+        std::unique_ptr<AVEncryptionInfo, decltype(ff::av_encryption_info_free)>
+            info(ff::av_encryption_info_get_side_data(side, side_size),
+                 ff::av_encryption_info_free);
+        if (!info || input.packet->size <= 0)
+          throw std::runtime_error("invalid fixture encryption metadata");
+        auto entries = CencSubsamples(*info, input.packet->size);
+        if (info->subsample_count == 0 &&
+            (entries.size() != 1 || entries[0].clear_bytes != 0 ||
+             entries[0].cipher_bytes !=
+                 static_cast<uint32_t>(input.packet->size)))
+          throw std::runtime_error(
+              "whole-sample fixture was not mapped for CDM");
         ++encrypted;
+      }
       ff::av_packet_unref(input.packet);
     }
     fprintf(stderr, "synthetic CENC fixture: packets=%u encrypted=%u\n",
@@ -453,15 +489,15 @@ void DecodeSample(Host &host, const std::vector<uint8_t> &bytes,
           info->subsample_count > 1024 || input.packet->size <= 0 ||
           input.packet->size > static_cast<int>(kBound))
         throw std::runtime_error("unsupported CENC sample metadata");
-      std::vector<cdm::SubsampleEntry> subsamples;
-      uint64_t protected_bytes = info->subsample_count ? 0 : input.packet->size;
-      for (uint32_t i = 0; i < info->subsample_count; ++i) {
-        subsamples.push_back({info->subsamples[i].bytes_of_clear_data,
-                              info->subsamples[i].bytes_of_protected_data});
-        protected_bytes += info->subsamples[i].bytes_of_protected_data;
-      }
-      if (protected_bytes > static_cast<uint64_t>(input.packet->size))
-        throw std::runtime_error("CENC protected bytes exceed packet size");
+      auto subsamples = CencSubsamples(*info, input.packet->size);
+      uint64_t protected_bytes = 0;
+      for (const auto &entry : subsamples)
+        protected_bytes += entry.cipher_bytes;
+      if (!decrypted)
+        fprintf(stderr,
+                "native CDM: whole-sample mapping source_subsamples=%u "
+                "cdm_subsamples=%zu\n",
+                info->subsample_count, subsamples.size());
       cdm::InputBuffer_2 encrypted{};
       encrypted.data = input.packet->data;
       encrypted.data_size = input.packet->size;
