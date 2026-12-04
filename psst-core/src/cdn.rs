@@ -128,7 +128,7 @@ impl Cdn {
         let body = crate::audio::playplay::request_body(
             version,
             token,
-            crate::system_info::DEVICE_ID.as_bytes(),
+            crate::system_info::device_id().as_bytes(),
             seconds,
         );
         let base = self.get_spclient_base()?;
