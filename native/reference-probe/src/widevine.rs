@@ -114,6 +114,133 @@ fn metadata_files<'a>(
         .collect()
 }
 
+fn manifest_files<'a>(
+    manifest: &'a serde_json::Value,
+    uri: &str,
+) -> Result<Vec<&'a serde_json::Value>> {
+    let media = manifest["media"]
+        .as_object()
+        .ok_or("playback manifest has no media map")?;
+    let item = media
+        .get(uri)
+        .or_else(|| {
+            // A single-track request can be relinked to one regional recording.
+            if media.len() == 1 {
+                media.values().next()
+            } else {
+                None
+            }
+        })
+        .ok_or("playback manifest does not identify the requested track")?;
+    let files = item["item"]["manifest"]["file_ids_mp4"]
+        .as_array()
+        .ok_or("playback manifest has no CENC MP4 files")?;
+    Ok(files
+        .iter()
+        .filter(|file| {
+            matches!(file["format"].as_str(), Some("10" | "11"))
+                || matches!(file["format"].as_u64(), Some(10 | 11))
+        })
+        .collect())
+}
+
+fn hls_pssh(playlist: &str) -> Result<Option<Vec<u8>>> {
+    if !playlist.starts_with("#EXTM3U") {
+        return Err("invalid HLS playlist".into());
+    }
+    for line in playlist.lines() {
+        if !line.starts_with("#EXT-X-KEY:")
+            || !line.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
+        {
+            continue;
+        }
+        let Some(uri) = line
+            .split("URI=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+        else {
+            continue;
+        };
+        let Some((kind, data)) = uri.split_once(";base64,") else {
+            continue;
+        };
+        if !kind.starts_with("data:") || data.len() > 65536 {
+            return Err("invalid HLS Widevine init data".into());
+        }
+        let bytes = STANDARD.decode(data)?;
+        if bytes.is_empty() {
+            return Err("empty HLS Widevine init data".into());
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
+async fn playback_pssh(
+    session: &Session,
+    id: psst_core::item_id::ItemId,
+) -> Result<Option<Vec<u8>>> {
+    let uri = format!("spotify:track:{}", id.to_base62());
+    let endpoint = format!("/track-playback/v1/media/{uri}?manifestFileFormat=file_ids_mp4");
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json"),
+    );
+    headers.insert("app-platform", http::HeaderValue::from_static("WebPlayer"));
+    println!("native Widevine probe: requesting CENC MP4 playback manifest");
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        session
+            .spclient()
+            .request(&http::Method::GET, &endpoint, Some(headers), None),
+    )
+    .await??;
+    if response.len() > 1024 * 1024 {
+        return Err("playback manifest exceeds bound".into());
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&response)?;
+    let files = manifest_files(&manifest, &uri)?;
+    println!(
+        "native Widevine probe: playback manifest CENC MP4 candidates={}",
+        files.len()
+    );
+    for file in files {
+        let file_id = file["file_id"]
+            .as_str()
+            .ok_or("manifest file ID is missing")?;
+        if file_id.len() != 40 || !file_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("manifest file ID is not hexadecimal".into());
+        }
+        if let Some(pssh) =
+            tokio::time::timeout(Duration::from_secs(20), seektable(session, file_id)).await??
+        {
+            return Ok(Some(pssh));
+        }
+        let endpoint = format!("/sneaktables/v2/hls/1/{file_id}/audio.m3u8");
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        let playlist = tokio::time::timeout(
+            Duration::from_secs(20),
+            session
+                .spclient()
+                .request(&http::Method::GET, &endpoint, Some(headers), None),
+        )
+        .await??;
+        if playlist.len() > 1024 * 1024 {
+            return Err("HLS playlist exceeds bound".into());
+        }
+        if let Some(pssh) = hls_pssh(std::str::from_utf8(&playlist)?)? {
+            println!("native Widevine probe: real track PSSH found through playback manifest and HLS, bytes={}", pssh.len());
+            return Ok(Some(pssh));
+        }
+    }
+    Ok(None)
+}
+
 async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>> {
     let id = psst_core::item_id::ItemId::from_raw(
         track.gid.as_deref().ok_or("track ID is missing")?,
@@ -147,9 +274,7 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
     println!("native Widevine probe: version 4 metadata fields={fields:?}");
     let files = metadata_files(&metadata, &session.country());
     if files.is_empty() {
-        return Err(
-            "version 4 metadata has no region-allowed files, including alternatives".into(),
-        );
+        return playback_pssh(session, id).await;
     }
     let formats: Vec<_> = files
         .iter()
@@ -179,7 +304,7 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
-    use super::metadata_files;
+    use super::{hls_pssh, manifest_files, metadata_files};
     use serde_json::json;
 
     #[test]
@@ -202,6 +327,31 @@ mod tests {
         let metadata = json!({"file": [{"file_id": "root"}]});
         assert_eq!(metadata_files(&metadata, "US")[0]["file_id"], "root");
         assert!(metadata_files(&json!({}), "US").is_empty());
+    }
+
+    #[test]
+    fn playback_manifest_uses_only_cenc_files_and_allows_single_relink() {
+        let manifest = json!({"media":{"spotify:track:regional":{"item":{"manifest":{
+            "file_ids_mp4":[{"format":"10", "file_id":"cenc"}, {"format":"14", "file_id":"wrong"}],
+            "file_ids_mp4_cbcs":[{"format":"14", "file_id":"cbcs"}]
+        }}}}});
+        let files = manifest_files(&manifest, "spotify:track:requested").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["file_id"], "cenc");
+        let ambiguous = json!({"media":{"a":{},"b":{}}});
+        assert!(manifest_files(&ambiguous, "spotify:track:requested").is_err());
+    }
+
+    #[test]
+    fn hls_init_data_requires_widevine_key_format() {
+        let playlist = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:text/plain;base64,AQID\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n";
+        assert_eq!(hls_pssh(playlist).unwrap(), Some(vec![1, 2, 3]));
+        assert!(hls_pssh(
+            "#EXTM3U\n#EXT-X-KEY:URI=\"skd://asset\",KEYFORMAT=\"com.apple.streamingkeydelivery\""
+        )
+        .unwrap()
+        .is_none());
+        assert!(hls_pssh("not a playlist").is_err());
     }
 }
 
