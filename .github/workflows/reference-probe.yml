@@ -5,6 +5,7 @@ on:
     branches: [native-playplay-port]
     paths:
       - 'native/reference-probe/**'
+      - 'native/widevine/**'
       - '.github/workflows/reference-probe.yml'
 permissions:
   contents: read
@@ -18,6 +19,10 @@ jobs:
           workspaces: native/reference-probe -> target
       - name: Check formatting
         run: cargo fmt --manifest-path native/reference-probe/Cargo.toml -- --check
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build native CDM host
+        shell: cmd
+        run: cl /std:c++17 /EHsc /W4 /O2 native\widevine\probe.cpp /Fe:psst-widevine-probe.exe
       - name: Build comparison probe
         run: cargo build --release --manifest-path native/reference-probe/Cargo.toml
       - uses: actions/upload-artifact@v4
@@ -26,4 +31,7 @@ jobs:
           path: |
             native/reference-probe/target/release/reference-probe.exe
             native/reference-probe/Cargo.lock
+            psst-widevine-probe.exe
+            native/widevine/NOTICE.md
+            native/widevine/LICENSE.chromium
           retention-days: 7

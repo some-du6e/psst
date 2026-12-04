@@ -1,0 +1,168 @@
+use std::{env, error::Error, path::PathBuf, process::Stdio, time::Duration};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use http_body_util::BodyExt;
+use librespot_core_reference::session::Session;
+use librespot_protocol::metadata::Track;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+async fn license(session: &Session, body: &[u8]) -> Result<Vec<u8>> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        super::bearer_license(session, "/widevine-license/v1/audio/license", body, None),
+    )
+    .await?
+}
+
+async fn seektable(session: &Session, file: &str) -> Result<Option<Vec<u8>>> {
+    let request = http::Request::builder()
+        .uri(format!("https://seektables.scdn.co/seektable/{file}.json"))
+        .body(bytes::Bytes::new())?;
+    let mut response = session.http_client().request_fut(request)?.await?;
+    if response.status() == http::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(format!("seektable HTTP {}", response.status()).into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(frame) = response.body_mut().frame().await {
+        if let Some(data) = frame?.data_ref() {
+            if bytes.len() + data.len() > 1024 * 1024 {
+                return Err("seektable exceeds bound".into());
+            }
+            bytes.extend_from_slice(data);
+        }
+    }
+    let table: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let pssh = table["pssh_widevine"].as_str().or(table["pssh"].as_str());
+    match pssh {
+        Some(value) => {
+            let pssh = STANDARD.decode(value)?;
+            if pssh.is_empty() || pssh.len() > 65536 {
+                return Err("PSSH exceeds bound".into());
+            }
+            if pssh.len() >= 8 && &pssh[4..8] == b"pssh" {
+                Ok(Some(pssh))
+            } else {
+                // Some seektables provide the PSSH payload without the ISO BMFF box.
+                let mut boxed = Vec::with_capacity(32 + pssh.len());
+                boxed.extend_from_slice(&((32 + pssh.len()) as u32).to_be_bytes());
+                boxed.extend_from_slice(b"pssh\0\0\0\0");
+                boxed.extend_from_slice(&[
+                    0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5,
+                    0x1d, 0x21, 0xed,
+                ]);
+                boxed.extend_from_slice(&(pssh.len() as u32).to_be_bytes());
+                boxed.extend_from_slice(&pssh);
+                Ok(Some(boxed))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > 65536 {
+        return Err("CDM input frame exceeds bound".into());
+    }
+    writer.write_u32_le(bytes.len() as u32).await?;
+    writer.write_all(bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let length = reader.read_u32_le().await? as usize;
+    if length == 0 || length > 65536 {
+        return Err("CDM output frame exceeds bound".into());
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub async fn run(session: &Session, track: &Track) -> Result<()> {
+    let module = env::var_os("PSST_WIDEVINE_CDM").ok_or("PSST_WIDEVINE_CDM is not set")?;
+    let module = PathBuf::from(module);
+    if !module.is_absolute() || !module.is_file() {
+        return Err("CDM path must name an installed absolute DLL path".into());
+    }
+    let formats: Vec<_> = track
+        .file
+        .iter()
+        .filter_map(|file| file.format.map(|f| f.value()))
+        .collect();
+    println!("native Widevine probe: available metadata format codes={formats:?}");
+    let mut pssh = None;
+    // Spotify's MP4 formats occupy wire values absent from the public metadata enum.
+    for format in [12, 11, 10, 13, 14, 15, 8, 9] {
+        for file in &track.file {
+            if file.format.map(|value| value.value()) != Some(format) {
+                continue;
+            }
+            let id = file.file_id.as_deref().ok_or("audio file ID is missing")?;
+            if id.len() != 20 {
+                continue;
+            }
+            let id = psst_core::item_id::FileId::from_raw(id).ok_or("invalid audio file ID")?;
+            if let Some(data) =
+                tokio::time::timeout(Duration::from_secs(20), seektable(session, &id.to_base16()))
+                    .await??
+            {
+                println!(
+                    "native Widevine probe: real track PSSH found, format={format}, bytes={}",
+                    data.len()
+                );
+                pssh = Some(data);
+                break;
+            }
+        }
+        if pssh.is_some() {
+            break;
+        }
+    }
+    let pssh = pssh.ok_or("track metadata contains no usable Widevine PSSH")?;
+    let certificate = license(session, &[8, 4]).await?;
+    let helper = env::current_exe()?
+        .parent()
+        .ok_or("probe directory is missing")?
+        .join("psst-widevine-probe.exe");
+    let mut command = tokio::process::Command::new(helper);
+    command
+        .arg(module)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let mut child = command.spawn()?;
+    let mut input = child.stdin.take().ok_or("helper stdin is missing")?;
+    let mut output = child.stdout.take().ok_or("helper stdout is missing")?;
+    let exchange = async {
+        write_frame(&mut input, &certificate).await?;
+        write_frame(&mut input, &pssh).await?;
+        let challenge = read_frame(&mut output).await?;
+        println!(
+            "native Widevine probe: requesting real track license, challenge bytes={}",
+            challenge.len()
+        );
+        let response = license(session, &challenge).await?;
+        write_frame(&mut input, &response).await?;
+        if read_frame(&mut output).await? != [1] {
+            return Err::<(), Box<dyn Error>>("CDM did not confirm a usable license".into());
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(55), exchange).await??;
+    drop(input);
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+    if !exit.success() {
+        return Err("native CDM host exited unsuccessfully".into());
+    }
+    println!("native Widevine probe: real track license installed in CDM; audio decryption and playback untested");
+    Ok(())
+}

@@ -22,6 +22,8 @@ use psst_core::{
 };
 use serde::Deserialize;
 
+mod widevine;
+
 #[derive(Clone, Deserialize)]
 struct Config {
     credentials: Credentials,
@@ -167,16 +169,22 @@ async fn bearer_license(
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().collect();
     if args.len() < 3
-        || args.len() > 7
+        || args.len() > 8
         || args.iter().skip(3).any(|arg| {
             !matches!(
                 arg.to_str(),
-                Some("--v2-compat" | "--bearer-only" | "--webapi-token" | "--widevine-certificate")
+                Some(
+                    "--v2-compat"
+                        | "--bearer-only"
+                        | "--webapi-token"
+                        | "--widevine-certificate"
+                        | "--widevine-license"
+                )
             )
         })
     {
         return Err(
-            "expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only] [--webapi-token] [--widevine-certificate]"
+            "expected CONFIG_PATH TRACK_BASE62_ID [--v2-compat] [--bearer-only] [--webapi-token] [--widevine-certificate] [--widevine-license]"
                 .into(),
         );
     }
@@ -192,6 +200,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .skip(3)
         .any(|arg| arg.to_str() == Some("--widevine-certificate"));
+    let widevine_license = args
+        .iter()
+        .skip(3)
+        .any(|arg| arg.to_str() == Some("--widevine-license"));
+    if widevine_license && (widevine_certificate || v2_compat || use_webapi) {
+        return Err(
+            "native Widevine license mode uses login5 and cannot combine other protocol modes"
+                .into(),
+        );
+    }
     if widevine_certificate && v2_compat {
         return Err("Widevine certificate and PlayPlay v2 modes cannot be combined".into());
     }
@@ -277,6 +295,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("no playable alternative")?;
             track = Track::fetch(&native, alternative)?;
         }
+    }
+    if widevine_license {
+        let session = reference::session::Session::new(Default::default(), None);
+        tokio::time::timeout(Duration::from_secs(30), session.connect(credentials, false))
+            .await??;
+        let result = widevine::run(&session, &track).await;
+        session.shutdown();
+        native.shutdown();
+        return result;
     }
     let path = track.to_media_path(320).ok_or("no audio file")?;
     let helper_path = Decoder::installed_path().ok_or("decoder helper is missing")?;
