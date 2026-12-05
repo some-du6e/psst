@@ -310,13 +310,21 @@ fn manifest_files<'a>(
     let files = item["item"]["manifest"]["file_ids_mp4"]
         .as_array()
         .ok_or("playback manifest has no CENC MP4 files")?;
-    Ok(files
+    let mut files: Vec<_> = files
         .iter()
         .filter(|file| {
             matches!(file["format"].as_str(), Some("10" | "11"))
                 || matches!(file["format"].as_u64(), Some(10 | 11))
         })
-        .collect())
+        .collect();
+    files.sort_by_key(|file| {
+        if file["format"].as_str() == Some("10") || file["format"].as_u64() == Some(10) {
+            0
+        } else {
+            1
+        }
+    });
+    Ok(files)
 }
 
 fn hls_pssh(playlist: &str) -> Result<Option<Vec<u8>>> {
@@ -375,7 +383,16 @@ async fn playback_pssh(
         return Err("playback manifest exceeds bound".into());
     }
     let manifest: serde_json::Value = serde_json::from_slice(&response)?;
-    let files = manifest_files(&manifest, &uri)?;
+    let mut files = manifest_files(&manifest, &uri)?;
+    if let Ok(format) = env::var("PSST_WIDEVINE_FORMAT") {
+        if !matches!(format.as_str(), "10" | "11") {
+            return Err("unsupported requested Widevine format".into());
+        }
+        files.retain(|file| {
+            file["format"].as_str() == Some(format.as_str())
+                || file["format"].as_u64().map(|value| value.to_string()) == Some(format.clone())
+        });
+    }
     println!(
         "native Widevine probe: playback manifest CENC MP4 candidates={}",
         files.len()
@@ -561,30 +578,53 @@ fn hls_parts(playlist: &m3u8_rs::MediaPlaylist) -> Result<Vec<HlsPart>> {
 
 async fn media_sample(session: &Session, selected: &mut TrackInit) -> Result<Vec<u8>> {
     let endpoint = format!("/sneaktables/v2/hls/1/{}/audio.m3u8", selected.file_id);
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::ACCEPT,
-        http::HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    let base = url::Url::parse(&format!("https://spclient.wg.spotify.com{endpoint}"))?;
+    println!(
+        "native Widevine probe: requesting global HLS mode 1 manifest, format={}",
+        selected.format
     );
-    let playlist = tokio::time::timeout(
-        Duration::from_secs(20),
-        session
-            .spclient()
-            .request(&http::Method::GET, &endpoint, Some(headers), None),
-    )
-    .await??;
-    if playlist.len() > 1024 * 1024 {
-        return Err("HLS playlist exceeds bound".into());
+    let token = session.login5().auth_token().await?;
+    let mut request = http::Request::builder()
+        .uri(base.as_str())
+        .header(
+            http::header::AUTHORIZATION,
+            format!("{} {}", token.token_type, token.access_token),
+        )
+        .header(http::header::ACCEPT, "application/vnd.apple.mpegurl")
+        .header("app-platform", "WebPlayer")
+        .header(http::header::REFERER, "https://open.spotify.com/");
+    if env::var("PSST_HLS_CLIENT_TOKEN").as_deref() != Ok("0") {
+        request = request.header("client-token", session.spclient().client_token().await?);
     }
+    let request = request.body(bytes::Bytes::new())?;
+    let fetch = async {
+        let mut response = session.http_client().request_fut(request)?.await?;
+        println!(
+            "native Widevine probe: global HLS manifest HTTP {}",
+            response.status()
+        );
+        if !response.status().is_success() {
+            return Err::<Vec<u8>, Box<dyn Error>>(
+                format!("global HLS manifest returned HTTP {}", response.status()).into(),
+            );
+        }
+        let mut playlist = Vec::new();
+        while let Some(frame) = response.body_mut().frame().await {
+            if let Some(data) = frame?.data_ref() {
+                if playlist.len() + data.len() > 1024 * 1024 {
+                    return Err("HLS playlist exceeds bound".into());
+                }
+                playlist.extend_from_slice(data);
+            }
+        }
+        Ok(playlist)
+    };
+    let playlist = tokio::time::timeout(Duration::from_secs(20), fetch).await??;
     selected.pssh = hls_pssh(std::str::from_utf8(&playlist)?)?
         .ok_or("HLS mode 1 has no Widevine initialization data")?;
     let playlist =
         m3u8_rs::parse_media_playlist_res(&playlist).map_err(|_| "invalid HLS media playlist")?;
     let parts = hls_parts(&playlist)?;
-    let base = url::Url::parse(&format!(
-        "{}{endpoint}",
-        session.spclient().base_url().await?
-    ))?;
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut sample = Vec::new();
     for part in &parts {
@@ -706,11 +746,11 @@ mod tests {
     #[test]
     fn playback_manifest_uses_only_cenc_files_and_allows_single_relink() {
         let manifest = json!({"media":{"spotify:track:regional":{"item":{"manifest":{
-            "file_ids_mp4":[{"format":"10", "file_id":"cenc"}, {"format":"14", "file_id":"wrong"}],
+            "file_ids_mp4":[{"format":"11", "file_id":"high"}, {"format":"10", "file_id":"cenc"}, {"format":"14", "file_id":"wrong"}],
             "file_ids_mp4_cbcs":[{"format":"14", "file_id":"cbcs"}]
         }}}}});
         let files = manifest_files(&manifest, "spotify:track:requested").unwrap();
-        assert_eq!(files.len(), 1);
+        assert_eq!(files.len(), 2);
         assert_eq!(files[0]["file_id"], "cenc");
         let ambiguous = json!({"media":{"a":{},"b":{}}});
         assert!(manifest_files(&ambiguous, "spotify:track:requested").is_err());
