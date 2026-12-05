@@ -15,6 +15,8 @@ protobuf = "3"
 http = "1"
 bytes = "1"
 base64 = "0.22"
+m3u8-rs = "6"
+url = "2"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "io-util"] }
 serde = { version = "1", features = ["derive"] }

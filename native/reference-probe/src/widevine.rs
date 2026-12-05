@@ -501,57 +501,145 @@ async fn modern_pssh(session: &Session, track: &Track) -> Result<Option<TrackIni
     Ok(None)
 }
 
-async fn media_sample(session: &Session, selected: &TrackInit) -> Result<Vec<u8>> {
-    let endpoint = format!(
-        "/storage-resolve/v2/files/audio/interactive/{}/{}?alt=json",
-        selected.format, selected.file_id
-    );
+#[derive(Debug, PartialEq)]
+struct HlsPart {
+    uri: String,
+    range: Option<(u64, u64)>,
+}
+
+fn hls_parts(playlist: &m3u8_rs::MediaPlaylist) -> Result<Vec<HlsPart>> {
+    let map = playlist
+        .segments
+        .first()
+        .and_then(|segment| segment.map.as_ref())
+        .ok_or("HLS media playlist has no initialization map")?;
+    let mut parts = vec![HlsPart {
+        uri: map.uri.clone(),
+        range: map
+            .byte_range
+            .as_ref()
+            .map(|range| (range.offset.unwrap_or(0), range.length)),
+    }];
+    let mut previous: Option<(String, u64)> = None;
+    for segment in playlist.segments.iter().take(8) {
+        if segment.discontinuity {
+            return Err("HLS sample crosses a discontinuity".into());
+        }
+        if let Some(next_map) = &segment.map {
+            if next_map.uri != map.uri || next_map.byte_range != map.byte_range {
+                return Err("HLS sample changes its initialization map".into());
+            }
+        }
+        let range = if let Some(range) = &segment.byte_range {
+            let offset = match range.offset {
+                Some(offset) => offset,
+                None => previous
+                    .as_ref()
+                    .filter(|(uri, _)| uri == &segment.uri)
+                    .map(|(_, end)| *end)
+                    .ok_or("implicit HLS byte range has no preceding range for the same URI")?,
+            };
+            let end = offset
+                .checked_add(range.length)
+                .ok_or("HLS byte range overflow")?;
+            if range.length == 0 {
+                return Err("HLS byte range is empty".into());
+            }
+            previous = Some((segment.uri.clone(), end));
+            Some((offset, range.length))
+        } else {
+            previous = None;
+            None
+        };
+        parts.push(HlsPart {
+            uri: segment.uri.clone(),
+            range,
+        });
+    }
+    Ok(parts)
+}
+
+async fn media_sample(session: &Session, selected: &mut TrackInit) -> Result<Vec<u8>> {
+    let endpoint = format!("/sneaktables/v2/hls/1/{}/audio.m3u8", selected.file_id);
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::ACCEPT,
-        http::HeaderValue::from_static("application/json"),
+        http::HeaderValue::from_static("application/vnd.apple.mpegurl"),
     );
-    let locations = tokio::time::timeout(
+    let playlist = tokio::time::timeout(
         Duration::from_secs(20),
         session
             .spclient()
             .request(&http::Method::GET, &endpoint, Some(headers), None),
     )
     .await??;
-    if locations.len() > 65536 {
-        return Err("CDN resolution exceeds bound".into());
+    if playlist.len() > 1024 * 1024 {
+        return Err("HLS playlist exceeds bound".into());
     }
-    let locations: serde_json::Value = serde_json::from_slice(&locations)?;
-    let uri = locations["cdnurl"][0]
-        .as_str()
-        .ok_or("MP4 storage resolution has no CDN URL")?;
-    if !uri.starts_with("https://") {
-        return Err("MP4 CDN URL is not HTTPS".into());
-    }
+    selected.pssh = hls_pssh(std::str::from_utf8(&playlist)?)?
+        .ok_or("HLS mode 1 has no Widevine initialization data")?;
+    let playlist =
+        m3u8_rs::parse_media_playlist_res(&playlist).map_err(|_| "invalid HLS media playlist")?;
+    let parts = hls_parts(&playlist)?;
+    let base = url::Url::parse(&format!(
+        "{}{endpoint}",
+        session.spclient().base_url().await?
+    ))?;
     const LIMIT: usize = 16 * 1024 * 1024;
-    let request = http::Request::builder()
-        .uri(uri)
-        .header(http::header::RANGE, format!("bytes=0-{}", LIMIT - 1))
-        .body(bytes::Bytes::new())?;
-    let mut response = session.http_client().request_fut(request)?.await?;
-    if !response.status().is_success() {
-        return Err(format!("encrypted sample HTTP {}", response.status()).into());
-    }
     let mut sample = Vec::new();
-    while let Some(frame) = response.body_mut().frame().await {
-        if let Some(data) = frame?.data_ref() {
-            let count = data.len().min(LIMIT - sample.len());
-            sample.extend_from_slice(&data[..count]);
-            if sample.len() == LIMIT {
-                break;
+    for part in &parts {
+        let uri = base.join(&part.uri)?;
+        if uri.scheme() != "https" {
+            return Err("HLS media URI is not HTTPS".into());
+        }
+        let mut request = http::Request::builder().uri(uri.as_str());
+        if let Some((offset, length)) = part.range {
+            let end = offset
+                .checked_add(length)
+                .and_then(|end| end.checked_sub(1))
+                .ok_or("invalid HLS byte range")?;
+            request = request.header(http::header::RANGE, format!("bytes={offset}-{end}"));
+        }
+        if uri.origin() == base.origin() {
+            let token = session.login5().auth_token().await?;
+            request = request.header(
+                http::header::AUTHORIZATION,
+                format!("{} {}", token.token_type, token.access_token),
+            );
+        }
+        let mut response = session
+            .http_client()
+            .request_fut(request.body(bytes::Bytes::new())?)?
+            .await?;
+        if !response.status().is_success()
+            || (part.range.is_some() && response.status() != http::StatusCode::PARTIAL_CONTENT)
+        {
+            return Err(format!("HLS media part returned HTTP {}", response.status()).into());
+        }
+        let start = sample.len();
+        while let Some(frame) = response.body_mut().frame().await {
+            if let Some(data) = frame?.data_ref() {
+                if sample.len() + data.len() > LIMIT {
+                    return Err("HLS sample exceeds bound".into());
+                }
+                sample.extend_from_slice(data);
             }
+        }
+        if sample.len() == start
+            || part
+                .range
+                .is_some_and(|(_, length)| sample.len() - start != length as usize)
+        {
+            return Err("HLS media part length does not match playlist".into());
         }
     }
     if sample.is_empty() {
         return Err("encrypted MP4 sample is empty".into());
     }
     println!(
-        "native Widevine probe: fetched bounded encrypted MP4 sample, bytes={}",
+        "native Widevine probe: fetched HLS mode 1 sample, format={}, parts={}, bytes={}",
+        selected.format,
+        parts.len(),
         sample.len()
     );
     Ok(sample)
@@ -559,8 +647,39 @@ async fn media_sample(session: &Session, selected: &TrackInit) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod tests {
-    use super::{hls_pssh, manifest_files, metadata_files, service_certificate};
+    use super::{
+        hls_parts, hls_pssh, manifest_files, metadata_files, service_certificate, HlsPart,
+    };
     use serde_json::json;
+
+    #[test]
+    fn hls_sample_includes_init_and_resolves_implicit_byte_ranges() {
+        let text = b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"512@0\"\n#EXTINF:5,\n#EXT-X-BYTERANGE:100@512\nmedia.mp4\n#EXTINF:5,\n#EXT-X-BYTERANGE:100\nmedia.mp4\n#EXT-X-ENDLIST\n";
+        let playlist = m3u8_rs::parse_media_playlist_res(text).unwrap();
+        assert_eq!(
+            hls_parts(&playlist).unwrap(),
+            vec![
+                HlsPart {
+                    uri: "init.mp4".into(),
+                    range: Some((0, 512))
+                },
+                HlsPart {
+                    uri: "media.mp4".into(),
+                    range: Some((512, 100))
+                },
+                HlsPart {
+                    uri: "media.mp4".into(),
+                    range: Some((612, 100))
+                },
+            ]
+        );
+        let changed = String::from_utf8(text.to_vec()).unwrap().replace(
+            "#EXT-X-BYTERANGE:100\nmedia.mp4",
+            "#EXT-X-BYTERANGE:100\nother.mp4",
+        );
+        let playlist = m3u8_rs::parse_media_playlist_res(changed.as_bytes()).unwrap();
+        assert!(hls_parts(&playlist).is_err());
+    }
 
     #[test]
     fn alternative_files_follow_region_restrictions() {
@@ -669,14 +788,14 @@ pub async fn run(session: &Session, track: &Track, audible: bool) -> Result<()> 
             break;
         }
     }
-    let pssh = match pssh {
+    let mut pssh = match pssh {
         Some(pssh) => pssh,
         None => modern_pssh(session, track)
             .await?
             .ok_or("track metadata contains no usable Widevine PSSH")?,
     };
     let media =
-        tokio::time::timeout(Duration::from_secs(30), media_sample(session, &pssh)).await??;
+        tokio::time::timeout(Duration::from_secs(45), media_sample(session, &mut pssh)).await??;
     let certificate = service_certificate(&license(session, &[8, 4]).await?)?;
     println!(
         "native Widevine probe: unwrapped signed service certificate, bytes={}",
