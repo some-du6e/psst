@@ -2,7 +2,11 @@ use std::time::Duration;
 
 use crate::{
     audio::{
-        decode::AudioDecoder, decrypt::AudioKey, normalize::NormalizationLevel, probe::TrackProbe,
+        decode::AudioDecoder,
+        decrypt::AudioKey,
+        normalize::NormalizationLevel,
+        playplay::{Decoder, RemoteAudioKey},
+        probe::TrackProbe,
     },
     cache::CacheHandle,
     cdn::CdnHandle,
@@ -57,7 +61,22 @@ impl PlaybackItem {
                 });
             }
             _ => {
-                let key = load_audio_key(&path, session, &cache)?;
+                let key = match load_audio_key(&path, session, &cache) {
+                    Ok(key) => RemoteAudioKey::Aes(key),
+                    Err(Error::AudioKeyRejected { code: 1 })
+                        if Decoder::installed_path().is_some() =>
+                    {
+                        log::info!("legacy audio key refused; trying native PlayPlay decoder");
+                        let mut decoder = Decoder::start(&Decoder::installed_path().unwrap())?;
+                        let (version, token) = decoder.configuration()?;
+                        let license =
+                            cdn.request_playplay_license(path.file_id, version, &token)?;
+                        decoder.set_license(&license)?;
+                        log::info!("native PlayPlay license accepted");
+                        RemoteAudioKey::PlayPlay(decoder)
+                    }
+                    Err(err) => return Err(err),
+                };
                 // Keep the queue/UI identity, after requesting the actual file owner's key.
                 let path = MediaPath {
                     item_id: self.item_id,

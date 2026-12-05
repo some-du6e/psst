@@ -1,0 +1,83 @@
+name: Experimental native PlayPlay port
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-playplay-port]
+    paths:
+      - 'psst-core/**'
+      - 'psst-gui/**'
+      - 'Cargo.*'
+      - 'native/playplay/**'
+      - '.github/workflows/playplay-port.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  resources:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user libc6-armhf-cross
+      - run: python3 -m pip install pyelftools==0.32
+      - name: Verify and prepare pinned upstream resources
+        run: python3 native/playplay/recover.py generated
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-decoder-resources
+          path: |
+            generated/resources.h
+            generated/baseline.json
+            generated/licenses
+          retention-days: 7
+  windows:
+    needs: resources
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-decoder-resources
+          path: generated
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja git
+      - name: Build Windows byte-range decoder
+        shell: msys2 {0}
+        run: |
+          git init unicorn
+          git -C unicorn remote add origin https://github.com/unicorn-engine/unicorn.git
+          git -C unicorn fetch --depth 1 origin 8028ec436f2d9376525352dd38ed9ed6b9f6be10
+          git -C unicorn checkout --detach FETCH_HEAD
+          cmake -S unicorn -B build-unicorn -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=ON
+          cmake --build build-unicorn --parallel 4
+          mkdir -p dist
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iunicorn/include -Igenerated native/playplay/decoder.c -Lbuild-unicorn -lunicorn -o dist/psst-playplay-decoder.exe
+          cp build-unicorn/*.dll dist/
+          cp /ucrt64/bin/libgcc_s_seh-1.dll /ucrt64/bin/libwinpthread-1.dll dist/
+      - name: Test Windows pipe protocol
+        run: python native/playplay/smoke.py dist/psst-playplay-decoder.exe generated/baseline.json
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test native playback core
+        run: cargo test -p psst-core --features cpal --lib
+      - name: Build player and silent live probe
+        run: |
+          cargo build --profile native-test -p psst-gui
+          cargo build --profile native-test -p psst-core --features cpal --example native_probe
+      - name: Assemble experimental package
+        shell: pwsh
+        run: |
+          Copy-Item target/native-test/psst-gui.exe dist/psst-native-playplay.exe
+          Copy-Item target/native-test/examples/native_probe.exe dist/
+          Copy-Item -Recurse generated/licenses dist/
+          Copy-Item native/playplay/NOTICE.md,native/playplay/LICENSE.spotiya dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psst-playplay-windows-experimental
+          path: dist
+          retention-days: 7

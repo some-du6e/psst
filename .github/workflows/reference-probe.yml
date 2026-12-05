@@ -1,0 +1,68 @@
+name: Original backend comparison probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [native-playplay-port]
+    paths:
+      - 'native/reference-probe/**'
+      - 'native/widevine/**'
+      - '.github/workflows/reference-probe.yml'
+permissions:
+  contents: read
+jobs:
+  reference-probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/reference-probe -> target
+      - name: Check formatting
+        run: cargo fmt --manifest-path native/reference-probe/Cargo.toml -- --check
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Prepare pinned native media libraries
+        run: python native/widevine/prepare_ffmpeg.py
+      - name: Build native CDM host
+        shell: pwsh
+        run: |
+          $media = Get-ChildItem native/widevine/ffmpeg -Directory | Select-Object -First 1
+          & cl /std:c++17 /EHsc /W4 /O2 "/I$($media.FullName)/include" native/widevine/probe.cpp /Fe:psst-widevine-probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test encrypted AAC demux with a generated fixture
+        shell: pwsh
+        run: |
+          $media = Get-ChildItem native/widevine/ffmpeg -Directory | Select-Object -First 1
+          Copy-Item psst-widevine-probe.exe "$($media.FullName)/bin/"
+          & "$($media.FullName)/bin/ffmpeg.exe" -v error -f lavfi -i 'sine=frequency=660:sample_rate=44100:duration=1' -c:a aac -encryption_scheme cenc-aes-ctr -encryption_key 0102030405060708090a0b0c0d0e0f10 -encryption_kid 1112131415161718191a1b1c1d1e1f20 -y fixture.mp4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$($media.FullName)/bin/psst-widevine-probe.exe" --inspect-fixture "$pwd/fixture.mp4"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish native host before Rust compilation
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-cdm-host-windows
+          path: |
+            psst-widevine-probe.exe
+            native/widevine/NOTICE.md
+            native/widevine/LICENSE.chromium
+            native/widevine/ffmpeg/*/bin/*.dll
+            native/widevine/ffmpeg/*/LICENSE*
+            native/widevine/ffmpeg/*/doc/**
+          retention-days: 7
+      - name: Build comparison probe
+        run: cargo build --release --manifest-path native/reference-probe/Cargo.toml
+      - name: Test native license probe metadata selection
+        run: cargo test --release --manifest-path native/reference-probe/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-backend-probe-windows
+          path: |
+            native/reference-probe/target/release/reference-probe.exe
+            native/reference-probe/Cargo.lock
+            psst-widevine-probe.exe
+            native/widevine/NOTICE.md
+            native/widevine/LICENSE.chromium
+            native/widevine/ffmpeg/*/bin/*.dll
+            native/widevine/ffmpeg/*/LICENSE*
+            native/widevine/ffmpeg/*/doc/**
+          retention-days: 7

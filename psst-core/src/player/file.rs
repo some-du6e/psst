@@ -13,8 +13,8 @@ use symphonia::core::codecs::CodecType;
 use crate::{
     audio::{
         decode::{AudioCodecFormat, AudioDecoder},
-        decrypt::{AudioDecrypt, AudioKey},
         normalize::NormalizationData,
+        playplay::{RemoteAudioDecrypt, RemoteAudioKey},
     },
     cache::CacheHandle,
     cdn::{CdnHandle, CdnUrl},
@@ -159,13 +159,13 @@ impl MediaFile {
 
     pub fn remote_audio_source(
         &self,
-        key: AudioKey,
+        key: RemoteAudioKey,
     ) -> Result<(AudioDecoder, NormalizationData), Error> {
         let reader = self
             .storage()
             .expect("storage always set for remote files")
             .reader()?;
-        let mut decrypted = AudioDecrypt::new(key, reader);
+        let mut decrypted = RemoteAudioDecrypt::new(key, reader);
         let normalization = NormalizationData::parse(&mut decrypted)?;
         let encoded = OffsetFile::new(decrypted, self.header_length())?;
         let decoded = AudioDecoder::new(encoded, self.codec_format())?;
